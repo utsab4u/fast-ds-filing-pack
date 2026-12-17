@@ -6,9 +6,10 @@ Requires: openpyxl, pypdf, reportlab (install into a throwaway venv).
 
 Subcommands
   scan       FILE...                         identify each file: kind, owner, masked PAN, period, encrypted, duplicates
-  dividends  XLSX... --csv OUT.csv           extract US dividend rows (INDmoney US-stocks or consolidated report)
+  dividends  XLSX... --csv OUT.csv           extract US dividend rows (INDmoney US-stocks/consolidated, or Vested Summary xlsx), per broker
   ais        AIS.pdf...                      sum Indian dividends in unlocked AIS PDFs (SFT-015 + TDS-194 not already in SFT)
   check      FILES... [--json]               per FY: foreign dividend declared? YES/NO/PARTIAL + amount (broker xlsx + ITR PDF/JSON + AIS PDF)
+  fa         ITR.pdf... [--json]             Schedule FA: foreign broker/custodial + bank accounts and holdings (account numbers masked)
   statement  --csv ROWS.csv --fy FY... --report XLSX --out OUT.pdf [--itr-div FY=N] [--ais-div FY=N]
   zip        --out OUT.zip LABEL=PATH...     rewrite PDFs cleanly, zip with numbered names, audit (<= 5 MB)
   selftest                                   synthetic end-to-end check
@@ -16,6 +17,7 @@ Subcommands
 import argparse
 import csv
 import datetime as dt
+import functools
 import hashlib
 import io
 import os
@@ -28,6 +30,10 @@ from collections import defaultdict
 PAN_RE = re.compile(r"\b([A-Z]{5})\d{4}([A-Z])\b")
 DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}")
 ZIP_LIMIT = 5 * 1024 * 1024
+RATE_BASIS = {  # how each broker's report converts USD -> INR (shown in the statement's basis of computation)
+    "INDmoney": "SBI telegraphic transfer buying rate on the last day of the preceding month (Rule 115, Income-tax Rules, 1962)",
+    "Vested": "RBI reference rate on the last day of the preceding month (Vested uses RBI reference rates in place of SBI TT buying rates)",
+}
 
 
 def mask(s):
@@ -47,29 +53,62 @@ def fy_of(date_str):
     return f"{start}-{str(start + 1)[2:]}"
 
 
-def pdf_text(path):
+def open_pdf(path):
+    """PdfReader that also accepts the tax portal's ITR download, which wraps the PDF in a Java-serialized Object[]."""
     import pypdf
-    r = pypdf.PdfReader(path)
+    b = open(path, "rb").read()
+    if not b:
+        raise ValueError("empty file (0 bytes) - download again, or use the ITR JSON")
+    if b.startswith(b"\xac\xed\x00\x05") and b"%PDF" in b:
+        b = b[b.index(b"%PDF"):]  # PDF is the last array element and runs to EOF; its xref offsets count from here
+    return pypdf.PdfReader(io.BytesIO(b))
+
+
+def pdf_text(path):
+    """(text, pages), or (None, 0) if encrypted. Cached per file version: big ITRs take ~1s each and are read by scan, check and itr_facts."""
+    st = os.stat(path)
+    return _pdf_text(path, st.st_mtime_ns, st.st_size)
+
+
+@functools.lru_cache(maxsize=64)
+def _pdf_text(path, _mtime, _size):
+    r = open_pdf(path)
     if r.is_encrypted:
         return None, 0
     return "\n".join(p.extract_text() or "" for p in r.pages), len(r.pages)
 
 
-def xlsx_header(path):
+def load_xlsx(path):
+    """openpyxl workbook; strips Vested's invalid <tabColor rgb="#3355FF\\t"/> that openpyxl rejects."""
     import openpyxl
-    wb = openpyxl.load_workbook(path, data_only=True)
-    ws = wb.worksheets[0]
-    info = {"sheets": wb.sheetnames}
+    try:
+        return openpyxl.load_workbook(path, data_only=True)
+    except ValueError:
+        zin, buf = zipfile.ZipFile(path), io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as z:
+            for n in zin.namelist():
+                d = zin.read(n)
+                z.writestr(n, re.sub(rb"<tabColor[^>]*/>", b"", d) if n.startswith("xl/worksheets/") else d)
+        return openpyxl.load_workbook(buf, data_only=True)
+
+
+def xlsx_header(path):
+    """(workbook, info) - info: sheets, broker, name, pan, period. INDmoney: top of first sheet; Vested: 'User Details' sheet."""
+    wb = load_xlsx(path)
+    vested = "User Details" in wb.sheetnames
+    ws = wb["User Details"] if vested else wb.worksheets[0]
+    info = {"sheets": wb.sheetnames, "broker": "Vested" if vested else "INDmoney"}
     for r in ws.iter_rows(min_row=1, max_row=8, values_only=True):
         v = [x for x in r if x not in (None, "")]
         if len(v) >= 2:
-            k = str(v[0])
-            if k.startswith("Client Name"):
+            k = str(v[0]).strip()
+            if k.startswith("Client Name") or k == "Name":
                 info["name"] = v[1]
-            elif k.startswith("Client PAN"):
+            elif k.startswith("Client PAN") or k == "PAN":
                 info["pan"] = v[1]
             elif k.startswith(("Financial Year", "Tax Year")):
-                info["period"] = f"{k.rstrip(':')} {v[1]}"
+                y = re.match(r"\d\d/\d\d/(20\d\d)\s*-", str(v[1]))  # Vested: "01/04/2024 - 31/03/2025"
+                info["period"] = f"Financial Year {y.group(1)}-{(int(y.group(1)) + 1) % 100:02d}" if y else f"{k.rstrip(':')} {v[1]}"
     return wb, info
 
 
@@ -83,10 +122,12 @@ def scan_file(f, seen):
     try:
         if f.lower().endswith(".xlsx"):
             _, info = xlsx_header(f)
-            kind = "broker-consolidated" if "LTCG" in info["sheets"] else (
-                "broker-us-stocks" if "US Stocks" in info["sheets"] else "xlsx-other")
-            row.update(kind=kind, owner=info.get("name", "?"), pan=mask(info.get("pan", "?")),
-                       period=info.get("period", "?"))
+            sh = info["sheets"]
+            kind = ("broker-vested" if "Transaction History" in sh else
+                    "broker-consolidated" if "LTCG" in sh else
+                    "broker-us-stocks" if "US Stocks" in sh else "xlsx-other")
+            row.update(kind=kind, broker=info["broker"] if kind.startswith("broker-") else "",
+                       owner=info.get("name", "?"), pan=mask(info.get("pan", "?")), period=info.get("period", "?"))
         elif f.lower().endswith(".pdf"):
             t, _ = pdf_text(f)
             if t is None:
@@ -146,9 +187,36 @@ def cmd_scan(a):
 
 
 # ---------------------------------------------------------------- dividends
+def _vested_rows(wb):
+    """Vested 'Transaction History': (dividends, other income). Gross INR = USD received x Vested's rate (matches its Summary)."""
+    rows, other, sec = [], [], None
+    for r in wb["Transaction History"].iter_rows(values_only=True):
+        c = list(r[:8]) + [None] * (8 - len(r[:8]))
+        if c[0] in ("Dividends", "Interest Income", "SLIP Income") or str(c[0]).endswith("Gains (Losses)"):
+            sec = c[0]
+            continue
+        if sec == "Dividends" and DATE_RE.match(str(c[1])):
+            # Security, Dividend Date, per share, Received USD, Tax USD (negative), Net USD, rate, Net INR (after tax - not used)
+            d, usd, tax, rate = str(c[1])[:10], float(c[3]), abs(float(c[4] or 0)), float(c[6])
+            rows.append(dict(fy=fy_of(d), date=d, company=str(c[0]).strip(), rate=rate, usd=usd,
+                             inr=usd * rate, tax_usd=tax, tax_inr=tax * rate, broker="Vested"))  # unrounded: totals match Vested's Summary
+        elif sec in ("Interest Income", "SLIP Income") and DATE_RE.match(str(c[0])):
+            usd, rate = float(c[1]), float(c[2] if sec == "Interest Income" else c[4])  # SLIP: date, USD, tax, net, rate, INR
+            other.append(dict(fy=fy_of(str(c[0])), date=str(c[0])[:10], kind=sec.split()[0].title(), usd=usd,
+                              inr=usd * rate, broker="Vested"))
+    return rows, other
+
+
 def extract_dividends(path):
-    """Return (rows, info). Row = dict(fy,date,company,usd,rate,inr,tax_usd,tax_inr)."""
+    """Return (rows, info). Row = dict(fy,date,company,usd,rate,inr,tax_usd,tax_inr,broker).
+    info["other_income"] = foreign interest/SLIP rows (Vested), not part of the dividend check."""
     wb, info = xlsx_header(path)
+    info["other_income"] = []
+    if "Transaction History" in wb.sheetnames:
+        rows, info["other_income"] = _vested_rows(wb)
+        return rows, info
+    if "US Stocks" not in wb.sheetnames and "Dividend" not in wb.sheetnames:
+        return [], info  # not a dividend report (e.g. Vested Form 67 / Schedule FA helper xlsx)
     sheet = "US Stocks" if "US Stocks" in wb.sheetnames else "Dividend"
     ws = wb[sheet]
     rows, in_sec = [], False
@@ -167,32 +235,51 @@ def extract_dividends(path):
             # layout: company, date, SBI rate, USD, INR, tax USD, tax INR, broker
             d = str(v[1])[:10]
             rows.append(dict(fy=fy_of(d), date=d, company=str(v[0]).strip(), rate=float(v[2]),
-                             usd=float(v[3]), inr=float(v[4]), tax_usd=float(v[5]), tax_inr=float(v[6])))
+                             usd=float(v[3]), inr=float(v[4]), tax_usd=float(v[5]), tax_inr=float(v[6]), broker="INDmoney"))
     return rows, info
 
 
+def _union(groups, key):
+    """Merge rows from several files: a row repeated inside one file is real (two credits the same day) and is kept;
+    the same row appearing again in another file (re-download, per-FY + consolidated) is dropped."""
+    from collections import Counter
+    keep, out = Counter(), []
+    for rows in groups:
+        seen = Counter()
+        for r in rows:
+            k = key(r)
+            seen[k] += 1
+            if seen[k] > keep[k]:
+                keep[k] += 1
+                out.append(r)
+    return out
+
+
 def load_dividends(files):
-    """Dividend rows from broker xlsx files, deduped and date-sorted -> (rows, {(name, masked PAN)})."""
-    allrows, owners = [], set()
+    """Broker xlsx files -> (dividend rows, {(name, masked PAN)}, other-income rows), deduped and date-sorted."""
+    groups, owners, ogroups = [], set(), []
     for f in files:
         rows, info = extract_dividends(f)
-        owners.add((info.get("name"), mask(info.get("pan"))))
-        allrows += rows
-    # dedupe (same FY report downloaded twice, or per-FY + consolidated report)
-    uniq = {(r["date"], r["company"], r["usd"], r["inr"]): r for r in allrows}
-    return sorted(uniq.values(), key=lambda r: r["date"]), owners
+        if info.get("pan"):
+            owners.add((info.get("name"), mask(info.get("pan"))))
+        groups.append(rows)
+        ogroups.append(info["other_income"])
+    # broker in key: two apps can pay the same cents on the same day
+    rows = _union(groups, lambda r: (r["broker"], r["date"], r["company"], r["usd"], r["inr"]))
+    other = _union(ogroups, lambda r: (r["broker"], r["date"], r["kind"], r["usd"], r["inr"]))
+    return sorted(rows, key=lambda r: r["date"]), owners, sorted(other, key=lambda r: r["date"])
 
 
 def rate_check(rows):
-    """Rule 115 uses one rate per month (SBI TT buy on last day of previous month) -> {month: rates} where >1 rate."""
+    """Rule 115 uses one rate per month (SBI TT buy on last day of previous month) -> {broker month: rates} where >1 rate."""
     month_rates = defaultdict(set)
-    for r in rows:
-        month_rates[r["date"][:7]].add(r["rate"])
+    for r in rows:  # per broker: INDmoney (SBI TT) and Vested (RBI ref) legitimately differ in the same month
+        month_rates[f"{r.get('broker', '')} {r['date'][:7]}".strip()].add(r["rate"])
     return {m: sorted(x) for m, x in month_rates.items() if len(x) > 1}
 
 
 def cmd_dividends(a):
-    rows, owners = load_dividends(a.files)
+    rows, owners, other = load_dividends(a.files)
     if len(owners) > 1:
         print(f"!! files belong to different people: {owners} - stop and confirm", file=sys.stderr)
     with open(a.csv, "w", newline="") as fh:
@@ -201,11 +288,16 @@ def cmd_dividends(a):
         w.writerows(rows)
     by = defaultdict(lambda: [0, 0.0, 0.0, 0.0])
     for r in rows:
-        b = by[r["fy"]]
+        b = by[(r["fy"], r["broker"])]
         b[0] += 1; b[1] += r["usd"]; b[2] += r["inr"]; b[3] += r["tax_inr"]
-    for fy in sorted(by):
-        n, usd, inr, tax = by[fy]
-        print(f"FY {fy}: {n} dividends | US$ {usd:.2f} | INR {inr:.2f} (declare {rup(inr)}) | US tax INR {tax:.2f}")
+    for fy, broker in sorted(by):
+        n, usd, inr, tax = by[(fy, broker)]
+        print(f"FY {fy} {broker}: {n} dividends | US$ {usd:.2f} | INR {inr:.2f} (declare {rup(inr)}) | US tax INR {tax:.2f}")
+    oth = defaultdict(float)
+    for r in other:
+        oth[(r["fy"], r["broker"], r["kind"])] += r["inr"]
+    for (fy, broker, kind), inr in sorted(oth.items()):
+        print(f"!! FY {fy} {broker}: foreign {kind.lower()} INR {inr:.2f} - not a dividend, not in this check; declare it too if it was not returned")
     odd = rate_check(rows)
     print("rate check: one rate per month" if not odd else f"!! >1 rate in a month (not Rule 115?): {odd}")
     print(f"owner(s): {owners} -> {a.csv}")
@@ -326,10 +418,13 @@ def analyze(files):
     """Per-FY verdicts from broker xlsx + ITR PDF/JSON + AIS PDF -> dict(years, rows, itrs, ais, owners, warnings)."""
     from collections import Counter
     itrs, ais, owners, warn = {}, {}, Counter(), []
-    rows, xowners = load_dividends([f for f in files if f.lower().endswith(".xlsx")])
-    foreign = defaultdict(float)
+    rows, xowners, other = load_dividends([f for f in files if f.lower().endswith(".xlsx")])
+    foreign, by_broker, other_by = defaultdict(float), defaultdict(lambda: defaultdict(float)), defaultdict(lambda: defaultdict(float))
     for r in rows:
         foreign[r["fy"]] += r["inr"]
+        by_broker[r["fy"]][r["broker"]] += r["inr"]
+    for r in other:
+        other_by[r["fy"]][f"{r['broker']} {r['kind'].lower()}"] += r["inr"]
     for _, pan in xowners:
         owners[pan] += 1
     for f in files:
@@ -340,7 +435,11 @@ def analyze(files):
                 continue
             x = itr_facts(f)
         elif low.endswith(".pdf"):
-            t, _ = pdf_text(f)
+            try:
+                t, _ = pdf_text(f)
+            except Exception as e:  # one broken download must not sink the whole check
+                warn.append(f"skip {os.path.basename(f)}: unreadable PDF ({e})")
+                continue
             if t is None:
                 warn.append(f"skip {os.path.basename(f)}: encrypted - use an unlocked copy")
                 continue
@@ -366,7 +465,7 @@ def analyze(files):
     if len(owners) > 1:
         warn.append(f"!! documents belong to different PANs: {dict(owners)} - results mix people")
     out = []
-    for fy in sorted(set(foreign) | set(itrs)):
+    for fy in sorted(set(foreign) | set(itrs) | set(other_by)):
         it = itrs.get(fy, {})
         if not it:  # e.g. current year, return not filed yet
             v, dec, und, why = "NO RETURN", 0, 0, "no ITR supplied for this year (not filed yet?)"
@@ -375,8 +474,10 @@ def analyze(files):
         if it.get("fsi_cg"):
             why += f"; FSI lists {it['fsi_cg']} under Capital Gain (check CG schedule)"
         out.append(dict(fy=fy, verdict=v, declared=dec, undeclared=und, foreign=rup(foreign.get(fy, 0)),
+                        by_broker={b: round(x, 2) for b, x in sorted(by_broker[fy].items())},
+                        other_income={k: round(x, 2) for k, x in sorted(other_by[fy].items()) if x},
                         itr=f"{it.get('form', '-')} filed {it.get('filed', '-')}", reason=why))
-    return dict(years=out, rows=rows, itrs=itrs, ais=ais, owners=dict(owners), warnings=warn)
+    return dict(years=out, rows=rows, other=other, itrs=itrs, ais=ais, owners=dict(owners), warnings=warn)
 
 
 def cmd_check(a):
@@ -391,7 +492,154 @@ def cmd_check(a):
     for o in out:
         amt = {"YES": f"₹{o['declared']}", "NO": f"₹{o['undeclared']} undeclared", "LIKELY NO": f"₹{o['undeclared']} undeclared?",
                "PARTIAL": f"₹{o['declared']} declared / ₹{o['undeclared']} undeclared"}.get(o["verdict"], "-")
-        print(f"FY {o['fy']} | {o['verdict']:<9} | {amt:<32} | {o['itr']} | {o['reason']}")
+        split = ", ".join(f"{b} {x:.2f}" for b, x in {**o["by_broker"], **o["other_income"]}.items())
+        print(f"FY {o['fy']} | {o['verdict']:<9} | {amt:<32} | {o['itr']} | {o['reason']}" + (f" | {split}" if split else ""))
+
+
+# ---------------------------------------------------------------- fa (Schedule FA: foreign brokers/banks/holdings in an ITR)
+FA_HEADS = [("bank", "Details of Foreign Depository Accounts"), ("custodial", "Details of Foreign Custodial Accounts"),
+            ("equity", "Details of Foreign Equity and Debt Interest"), (None, "Details of Foreign Cash Value Insurance")]
+ACCT_ROW = re.compile(r"^(\S+)\s+(.+?)\s+(BENEFICIAL\s*_?\s*OWNER|BENEFICIARY|OWNER)\s+(\d{2}/\d{2}/\d{4})\s+([\d,]+)\s+([\d,]+)\s*(.*)$", re.I)
+HOLD_ROW = re.compile(r"^(.*?)\s*([A-Za-z]+)\s+(\d{2}/\d{2}/\d{4})\s+([\d,]+(?:\s+[\d,]+)*)\s*$")
+NAME_END = re.compile(r"(?i)(\b(llc|inc\.?|ltd\.?|limited|corp\.?|corporation|plc|n\.v\.|s\.a\.|ag|co\.|class [a-c]|etf|bank)|\))\s*$")
+# shortcut: country lines are taken while upper-case; known names stop early so all-caps entity names aren't eaten - extend if a country is misread
+COUNTRIES = {"UNITED STATES OF AMERICA", "UNITED KINGDOM", "SINGAPORE", "IRELAND", "CANADA", "NETHERLANDS", "GERMANY",
+             "UNITED ARAB EMIRATES", "AUSTRALIA", "HONG KONG", "JAPAN", "SWITZERLAND", "LUXEMBOURG", "FRANCE", "CHINA", "TAIWAN"}
+_amt = lambda s: int(s.replace(",", ""))
+_iso = lambda d: f"{d[6:]}-{d[3:5]}-{d[:2]}"
+
+
+def mask_acct(a):
+    """Account numbers never leave the tool in full."""
+    return "…" + a[-4:] if len(a) > 4 else "…"
+
+
+def _fa_rows(lines):
+    """Split a Schedule FA table into row blocks. A row starts with its serial 'k' followed by a '<code>-<COUNTRY>' line."""
+    rows, k = [], 1
+    for i, l in enumerate(lines):
+        if l == str(k) and i + 1 < len(lines) and re.match(r"^\d+-[A-Z]", lines[i + 1]):
+            rows.append([])
+            k += 1
+        elif rows:
+            rows[-1].append(l)
+    return rows
+
+
+def _join(lines):
+    """Join PDF-wrapped cell lines; a line starting lower-case continues the previous word ("Amazon.co" + "m Inc.")."""
+    s = ""
+    for l in lines:
+        s += l if s and re.match(r"[a-z](?![A-Z])", l) and not s.endswith((" ", ",", "&", "-")) else f" {l}"
+    s = re.sub(r"(\w)- (\w)", r"\1-\2", re.sub(r"\s+,", ",", s))  # "Novo- Nordisk"
+    return re.sub(r"\(([^)]*)\)", lambda m: f"({m.group(1).replace(' ', '')})", s).strip()  # "(GOO GL)" ticker wraps
+
+
+def _fa_name(block):
+    """(country, institution/entity name) from the lines before the row's anchor line. Names wrap; the address follows."""
+    i, country = 0, ""
+    while i < len(block) and not re.search(r"[a-z]", block[i]) and re.sub(r"^\d+-", "", country) not in COUNTRIES:
+        country = f"{country} {block[i]}".strip()
+        i += 1
+    name, word = [], lambda l: re.sub(r"\W", "", l.split()[0]).lower()
+    for l in block[i:]:
+        address = l[:1].isdigit() or re.match(r"(?i)(one|two|three|p\.?o\.? box)\b", l) or (name and word(l) == word(name[0]))
+        if name and address and not name[-1].endswith(("&", "-", ",")):  # address starts: street number, or name repeated
+            break
+        name.append(l)
+        if NAME_END.search(l) or len(name) == 5:
+            break
+    return re.sub(r"^\d+-", "", country), _join(name)
+
+
+def schedule_fa(t):
+    """Schedule FA of an ITR PDF's text -> dict(cy, bank, custodial, equity), or None if the ITR has no Schedule FA.
+    bank/custodial rows: country, institution, account, status, opened, peak, closing, nature, amount (INR).
+    equity rows: country, entity, nature, acquired, initial, peak, closing, other (paid/credited and/or sale proceeds -
+    blank cells vanish from PDF text, so a single extra value can be either)."""
+    # ITR templates vary heading case ("Debt Interest"/"Debt interest") and the PDF text sometimes drops spaces
+    pos = {k: m.start() if (m := re.search(r"\s*".join(map(re.escape, h.split())), t, re.I)) else -1 for k, h in FA_HEADS}
+    if pos["custodial"] < 0:
+        return None
+    cy = re.search(r"Details of Foreign Custodial Accounts.*?31st December,?\s*(20\d\d)", t, re.S)
+    out = dict(cy=int(cy.group(1)) if cy else None, bank=[], custodial=[], equity=[])
+    for k, _ in FA_HEADS[:3]:
+        if pos[k] < 0:
+            continue
+        end = min([p for p in pos.values() if p > pos[k]] or [len(t)])
+        end = t.rfind("\n", 0, end) + 1 or end  # cut at the next heading's line start, else its "A3" label leaks into the last row
+        lines = [l.strip() for l in t[pos[k]:end].splitlines() if l.strip()
+                 and not l.startswith(("Acknowledgement Number", "*If the return is verified", "return (Notification"))]
+        for block in _fa_rows(lines):
+            rx = HOLD_ROW if k == "equity" else ACCT_ROW
+            j = next((n for n, l in enumerate(block) if rx.match(l)), None)
+            if j is None:
+                continue
+            m = rx.match(block[j])
+            country, name = _fa_name(block[:j])
+            if k == "equity":
+                nums = [_amt(x) for x in m.group(4).split()]
+                out[k].append(dict(country=country, entity=name, nature=m.group(2), acquired=_iso(m.group(3)),
+                                   initial=nums[0], peak=nums[1] if len(nums) > 1 else None,
+                                   closing=nums[2] if len(nums) > 2 else None, other=nums[3:]))
+            else:
+                tail = _join([m.group(7)] + block[j + 1:])
+                amt = re.search(r"([\d,]+)\s*$", tail)
+                nature = re.sub(r"\s+", " ", tail[:amt.start()] if amt else tail).strip()
+                out[k].append(dict(country=country, institution=name, account=re.sub(r"\s+", "", m.group(2)),
+                                   status=re.sub(r"[\s_]+", " ", m.group(3)).upper(), opened=_iso(m.group(4)),
+                                   peak=_amt(m.group(5)), closing=_amt(m.group(6)),
+                                   nature="" if nature.lower().startswith("no amount") else nature,
+                                   amount=_amt(amt.group(1)) if amt else 0))
+    return out
+
+
+def fa_report(files, warn=None):
+    """Schedule FA of each ITR PDF -> [dict(file, form, ay, owner, fa)], account numbers masked. Unreadable files go to warn."""
+    res = []
+    for f in files:
+        try:
+            t, _ = pdf_text(f)
+        except Exception as e:  # e.g. the portal's 0-byte downloads: report and carry on
+            (warn if warn is not None else []).append(f"{os.path.basename(f)}: unreadable ({e})")
+            continue
+        if t is None:
+            (warn if warn is not None else []).append(f"{os.path.basename(f)}: encrypted - use an unlocked copy")
+            continue
+        x, fa = itr_facts(f), schedule_fa(t)
+        if fa:
+            for r in fa["bank"] + fa["custodial"]:
+                r["account"] = mask_acct(r["account"])
+        res.append(dict(file=os.path.basename(f), form=x["form"], ay=x["ay"], owner=x["owner"], fa=fa))
+    return res
+
+
+def cmd_fa(a):
+    import json
+    from collections import Counter
+    warn = []
+    res = fa_report(a.files, warn)
+    for w in warn:
+        print(w, file=sys.stderr)
+    if a.json:
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+        return
+    for r in res:
+        fa = r["fa"]
+        print(f"{r['file']} | {r['form']} AY {r['ay']} | {r['owner']} | "
+              + (f"Schedule FA, calendar year {fa['cy']}" if fa else "no Schedule FA (ITR-1/4, or not filled)"))
+        if not fa:
+            continue
+        for k, label in (("custodial", "Broker/custodial accounts (A2)"), ("bank", "Bank accounts (A1)")):
+            print(f"  {label}: {len(fa[k])}")
+            for c in fa[k]:
+                print(f"    {c['institution']} [{c['country']}] acct {c['account']} opened {c['opened']} | peak ₹{c['peak']:,} "
+                      f"closing ₹{c['closing']:,} | paid/credited: {c['nature'] or 'none'} ₹{c['amount']:,}")
+        n = Counter(e["entity"] for e in fa["equity"])
+        print(f"  Holdings (A3): {len(fa['equity'])} lots in {len(n)} entities, initial ₹{sum(e['initial'] for e in fa['equity']):,}, "
+              f"closing ₹{sum(e['closing'] or 0 for e in fa['equity']):,}")
+        if n:
+            print("    " + ", ".join(f"{e} ×{c}" if c > 1 else e for e, c in n.items()))
 
 
 # ---------------------------------------------------------------- statement
@@ -419,7 +667,8 @@ def build_statement(rows, fys, name, pan, out, itr_div=None, ais_div=None, note=
             t.setStyle(TableStyle([("SPAN", (0, -1), (1, -1))]))
         return t
 
-    sel = [r for r in rows if r["fy"] in fys]
+    sel = [dict(r, broker=r.get("broker") or "INDmoney") for r in rows if r["fy"] in fys]  # old CSVs have no broker column
+    brokers = sorted({r["broker"] for r in sel})
     agg = {fy: [sum(r[k] for r in sel if r["fy"] == fy) for k in ("usd", "inr", "tax_inr")] for fy in fys}
     declared = {fy: rup(agg[fy][1]) for fy in fys}
     total = sum(declared.values())
@@ -434,20 +683,29 @@ def build_statement(rows, fys, name, pan, out, itr_div=None, ais_div=None, note=
           tbl([["Declarant", name], ["PAN", pan],
                ["Residential status (each previous year)", "Resident (other than not ordinarily resident)"],
                ["Nature of declaration", "Undisclosed foreign income - s.133 Table Sl. No. 1 (Form 1 Part B, type 2)"],
-               ["Source of income", "Cash dividends on US-listed shares/ETFs held in a foreign custodial (brokerage) account"]],
+               ["Source of income", "Cash dividends on US-listed shares/ETFs held in foreign custodial (brokerage) account(s) via "
+                + ", ".join(brokers)]],
               [60, 110]),
           Spacer(1, 5 * mm), Paragraph("1. Summary of income declared", H),
           tbl([["Previous year", "Nature of income", "Country", "Gross (US$)", "Gross (INR)", "Amount declared (INR)"]]
               + [[fy, "Dividend", "United States of America", f"{agg[fy][0]:.2f}", f"{agg[fy][1]:.2f}", f"{declared[fy]:,}"] for fy in fys]
-              + [["Total", "", "", "", "", f"{total:,}"]], [24, 24, 38, 22, 24, 38], bold_last=True),
-          Spacer(1, 5 * mm), Paragraph("2. Amount payable (s.133 Table Sl. No. 1)", H),
-          tbl([["Undisclosed foreign income", f"{total:,}"], ["Tax @ 30%", f"{tax:.2f}"],
-               ["Additional amount (100% of tax)", f"{tax:.2f}"], ["Total payable (rounded)", f"{payable:,}"]],
-              [110, 60], bold_last=True),
-          Spacer(1, 5 * mm), Paragraph("3. Basis of computation", H)]
+              + [["Total", "", "", "", "", f"{total:,}"]], [24, 24, 38, 22, 24, 38], bold_last=True)]
+    if len(brokers) > 1:
+        split = [[fy, b, f"{sum(r['usd'] for r in sel if (r['fy'], r['broker']) == (fy, b)):.2f}",
+                  f"{sum(r['inr'] for r in sel if (r['fy'], r['broker']) == (fy, b)):.2f}"]
+                 for fy in fys for b in brokers if any((r["fy"], r["broker"]) == (fy, b) for r in sel)]
+        el += [Spacer(1, 3 * mm), Paragraph("Split by broker", ss["Heading3"]),
+               tbl([["Previous year", "Broker", "Gross (US$)", "Gross (INR)"]] + split, [30, 60, 40, 40])]
+    el += [Spacer(1, 5 * mm), Paragraph("2. Amount payable (s.133 Table Sl. No. 1)", H),
+           tbl([["Undisclosed foreign income", f"{total:,}"], ["Tax @ 30%", f"{tax:.2f}"],
+                ["Additional amount (100% of tax)", f"{tax:.2f}"], ["Total payable (rounded)", f"{payable:,}"]],
+               [110, 60], bold_last=True),
+           Spacer(1, 5 * mm), Paragraph("3. Basis of computation", H)]
+    rate_basis = "; ".join(f"{b}: {RATE_BASIS.get(b, 'rate applied in the broker report')}" for b in brokers)
     basis = [
         "(a) Income is the gross dividend credited to the custodial account, before US withholding tax. No foreign tax credit or DTAA relief is claimed (CBDT FAQ Q87).",
-        "(b) Each dividend is converted at the SBI telegraphic transfer buying rate on the last day of the month preceding the month of receipt (Rule 115, Income-tax Rules, 1962).",
+        "(b) Each dividend is converted at the SBI telegraphic transfer buying rate on the last day of the month preceding the month of receipt (Rule 115, Income-tax Rules, 1962)."
+        if brokers == ["INDmoney"] else f"(b) Each dividend is converted at the rate applied in the broker's tax report - {rate_basis}.",
         "(c) The previous year is the Indian financial year (1 April - 31 March) in which the dividend was received.",
     ]
     if itr_div and ais_div:
@@ -459,12 +717,12 @@ def build_statement(rows, fys, name, pan, out, itr_div=None, ais_div=None, note=
     basis.append("(e) US tax withheld is shown in Annexure A for information only.")
     el += [Paragraph(p, B) for p in basis]
     el += [PageBreak(), Paragraph("Annexure A - Dividend-wise computation", H)]
-    for fy in fys:
-        data = [["Date received", "Company", "Gross (US$)", "SBI TT buy rate", "Gross (INR)", "US tax (INR)"]]
-        data += [[r["date"], Paragraph(r["company"].title(), S), f"{r['usd']:.2f}", f"{r['rate']}", f"{r['inr']:.2f}", f"{r['tax_inr']:.2f}"]
+    for fy in fys:  # short names are tickers (Vested): keep them upper-case
+        data = [["Date received", "Company", "Broker", "Gross (US$)", "Rate (INR/US$)", "Gross (INR)", "US tax (INR)"]]
+        data += [[r["date"], Paragraph(r["company"] if len(r["company"]) <= 5 else r["company"].title(), S), r["broker"], f"{r['usd']:.2f}", f"{r['rate']}", f"{r['inr']:.2f}", f"{r['tax_inr']:.2f}"]
                  for r in sel if r["fy"] == fy]
-        data.append(["Total", "", f"{agg[fy][0]:.2f}", "", f"{agg[fy][1]:.2f}", f"{agg[fy][2]:.2f}"])
-        el += [Paragraph(f"Previous year {fy}", ss["Heading3"]), tbl(data, [26, 58, 22, 26, 22, 22], True, True), Spacer(1, 4 * mm)]
+        data.append(["Total", "", "", f"{agg[fy][0]:.2f}", "", f"{agg[fy][1]:.2f}", f"{agg[fy][2]:.2f}"])
+        el += [Paragraph(f"Previous year {fy}", ss["Heading3"]), tbl(data, [22, 46, 20, 20, 24, 22, 22], True, True), Spacer(1, 4 * mm)]
     SimpleDocTemplate(out, pagesize=A4, leftMargin=18 * mm, rightMargin=18 * mm, topMargin=15 * mm,
                       bottomMargin=15 * mm, title="FAST-DS 2026 - Computation Statement").build(el)
     return declared, total, payable
@@ -487,7 +745,7 @@ def build_zip(out, items):
     import pypdf
     with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
         for i, (label, path) in enumerate(items, 1):
-            r = pypdf.PdfReader(path)
+            r = open_pdf(path)
             if r.is_encrypted:
                 raise SystemExit(f"{path} is password-protected - ask for an unlocked copy")
             w = pypdf.PdfWriter(clone_from=r)  # rewrite fixes broken xref tables (Excel exports)
@@ -538,6 +796,64 @@ def cmd_selftest(_a):
     assert declared == {"2022-23": 5, "2023-24": 13} and total == 18 and payable == 11, (declared, total, payable)
     size, report = build_zip(os.path.join(tmp, "p.zip"), [("Computation_Statement", pdf)])
     assert size < ZIP_LIMIT and report[0][0] == "01_Computation_Statement.pdf" and not report[0][2]
+    wrapped = os.path.join(tmp, "Form_pdf_x.pdf")  # tax-portal ITR download: Java-serialized Object[] around the PDF
+    open(wrapped, "wb").write(b"\xac\xed\x00\x05ur\x00\x13[Ljava.lang.Object;" + b"\x00" * 200 + open(pdf, "rb").read())
+    assert "Computation" in pdf_text(wrapped)[0]
+    # Vested: User Details sheet, gross = received USD x rate, tax negative, invalid tabColor that openpyxl rejects
+    v = os.path.join(tmp, "vested.xlsx")
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Transaction History"
+    ws.sheet_properties.tabColor = "FF3355FF"
+    for r in [["Dividends"], ["Security", "Dividend Date", "Per Share", "Received", "Tax", "Net", "Rate", "Net INR"],
+              ["META", "2024-06-27", 0.5, 0.08, -0.02, 0.06, 83.2988, "5.00"],
+              ["NIKE INC.", "2023-04-03", 0.4, 0.16, -0.04, 0.12, 82.0, "9.84"],  # same company/date as INDmoney row: must not dedupe
+              ["Interest Income"], ["Interest Paid Date", "USD", "Rate", "INR"], ["2024-04-02", 0.01, 83.3739, "0.83"],
+              ["2024-04-02", 0.01, 83.3739, "0.83"]]:  # two real credits on one day: both must survive dedupe
+        ws.append(r)
+    u = wb.create_sheet("User Details")
+    for r in [["User Details"], ["Financial Year", "01/04/2024 - 31/03/2025"], ["Name", "Test Person"], ["PAN", "ABCDE1234F"]]:
+        u.append(r)
+    wb.save(v)
+    zin, buf = zipfile.ZipFile(v), io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        for n in zin.namelist():
+            z.writestr(n, zin.read(n).replace(b'rgb="FF3355FF"', b'rgb="#3355FF\t"'))
+    open(v, "wb").write(buf.getvalue())
+    vrows, vinfo = extract_dividends(v)
+    assert vinfo["broker"] == "Vested" and vinfo["pan"] == "ABCDE1234F" and vinfo["period"] == "Financial Year 2024-25", vinfo
+    assert abs(vrows[0]["inr"] - 0.08 * 83.2988) < 1e-9 and vrows[0]["tax_usd"] == 0.02 and vrows[0]["broker"] == "Vested", vrows
+    assert vinfo["other_income"][0]["kind"] == "Interest" and vinfo["other_income"][0]["fy"] == "2024-25"
+    allrows, owners, other = load_dividends([x, v, v])  # v twice: re-download must not double, same-day repeats must stay
+    assert len(allrows) == 4 and len(owners) == 1 and len(other) == 2, (allrows, owners, other)
+    assert rate_check(allrows) == {}  # INDmoney and Vested rates in the same month are not a Rule 115 problem
+    res = analyze([x, v])
+    y = {o["fy"]: o for o in res["years"]}
+    assert y["2023-24"]["by_broker"] == {"INDmoney": 13.08, "Vested": 13.12} and y["2024-25"]["other_income"] == {"Vested interest": 1.67}, y
+    build_statement(allrows, ["2023-24", "2024-25"], "Test Person", "ABCDE1234F", pdf)
+    st = pdf_text(pdf)[0]
+    assert "Split by broker" in st and "RBI reference rate" in st, st[:400]
+    # schedule_fa(): layout of real ITR-2 PDF text (wrapped names/accounts, page-footer noise, trailing nature lines)
+    fa = schedule_fa("\n".join([
+        "A1 Details of Foreign Depository Accounts held ... 31st December, 2025", "1 2 3",
+        "A2", "Details of Foreign Custodial Accounts held ... 31st December, 2025", "1 2 3 4",
+        "1", "2-UNITED", "STATES OF", "AMERICA", "DriveWealth", ", LLC", "15", "Exchange", "Place, NJ",
+        "07302 ZZZZ00012 3 BENEFICIAL _OWNER 24/03/2025 1,23,335 5,424 Interest 60",
+        "2", "2-UNITED", "STATES OF", "AMERICA", "E-trade", "200 Hudson", "Acknowledgement Number : 1 Date of Filing : 30-Jul-2026*",
+        "07311 120- 1999-204 BENEFICIAL _OWNER 24/09/2021 3,19,829 0", "No Amount", "paid/credite", "d", "0",
+        "A3 Details of Foreign Equity and Debt interest held ... 31st December, 2025",
+        "1", "2-UNITED", "STATES OF", "AMERICA", "Amazon.co", "m Inc.", "410 Terry", "98109 Company 08/04/2025 4,242 6,153 5,674",
+        "2", "2-UNITED", "STATES OF", "AMERICA", "SERVICENO", "W INC.", "2225 Lawson", "95054 Company 03/11/2025 4,397 4,477 3,808",
+        "3", "2-UNITED", "STATES OF", "AMERICA", "Johnson &", "Johnson", "One Johnson & Johnson Plaza", "08933 Company 08/04/2025 1,697 2,494 2,425 44",
+        "A4 Details of Foreign Cash Value Insurance Contract"]))
+    assert fa["cy"] == 2025 and fa["bank"] == [], fa
+    c = fa["custodial"]
+    assert [x["institution"] for x in c] == ["DriveWealth, LLC", "E-trade"] and c[0]["account"] == "ZZZZ000123", c
+    assert (c[0]["nature"], c[0]["amount"], c[0]["peak"], c[0]["opened"]) == ("Interest", 60, 123335, "2025-03-24"), c[0]
+    assert (c[1]["account"], c[1]["nature"], c[1]["amount"], c[1]["closing"]) == ("120-1999-204", "", 0, 0), c[1]
+    assert [e["entity"] for e in fa["equity"]] == ["Amazon.com Inc.", "SERVICENO W INC.", "Johnson & Johnson"], fa["equity"]
+    assert fa["equity"][2]["other"] == [44] and fa["equity"][0]["country"] == "UNITED STATES OF AMERICA"
+    assert mask_acct("ZZZZ000123") == "…0123" and schedule_fa("no schedule here") is None
     txt = "SR\n1 SFT-015 Dividend income (SFT-015) TATA CONSULTANCY SERVICES LIMITED (X.AZ803) 1 1,368\n" \
           "2 TDS-194 Dividend received (Section 194) CESC LTD. (CALC00188G) 1 45\n" \
           "3 SFT-015 Dividend income (SFT-015) OIL AND NATURAL GAS CORPORATION LIMITED \n(X.AZ850)\n1 560\n"
@@ -569,6 +885,8 @@ def main():
     s = sp.add_parser("check", help="per FY: was the foreign dividend declared? YES/NO/PARTIAL + amount")
     s.add_argument("files", nargs="+", help="broker xlsx + ITR PDFs/JSONs + unlocked AIS PDFs, any order")
     s.add_argument("--json", action="store_true"); s.set_defaults(fn=cmd_check)
+    s = sp.add_parser("fa", help="Schedule FA of ITR PDFs: foreign broker/custodial + bank accounts and holdings (accounts masked)")
+    s.add_argument("files", nargs="+"); s.add_argument("--json", action="store_true"); s.set_defaults(fn=cmd_fa)
     s = sp.add_parser("selftest"); s.set_defaults(fn=cmd_selftest)
     a = p.parse_args()
     a.fn(a)

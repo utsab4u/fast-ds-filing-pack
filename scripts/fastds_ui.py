@@ -16,10 +16,10 @@ import signal
 import sys
 import tempfile
 import webbrowser
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-from fastds_pack import ZIP_LIMIT, analyze, build_statement, build_zip, mask, rate_check, scan_file, xlsx_header
+from fastds_pack import ZIP_LIMIT, analyze, build_statement, build_zip, fa_report, mask, rate_check, scan_file, xlsx_header
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ALLOWED_EXT = (".pdf", ".xlsx", ".json")
@@ -63,7 +63,8 @@ def missing_docs(scanned, res):
     kinds = [s.get("kind", "") for s in scanned]
     if not any(k.startswith("broker-") and k != "broker-pdf" for k in kinds):
         add("error", "Broker US-stocks tax report (xlsx) - one per FY since the account opened",
-            "INDmoney / Vested app -> Tax reports -> US stocks -> download xlsx. A consolidated report (with a Dividend sheet) also works.")
+            "INDmoney app -> Tax reports -> US stocks -> download xlsx (a consolidated report also works). "
+            "Vested: the Summary-<PAN>-<name>-FY<year>-Vested Finance.xlsx from its tax documents.")
     if not any(k in ("itr", "itr-json") for k in kinds):
         add("error", "ITR for every assessment year since the foreign account opened",
             "incometax.gov.in -> e-File -> Income Tax Returns -> View Filed Returns -> download the form PDF (or JSON if the PDF saves as 0 bytes).")
@@ -94,24 +95,32 @@ def missing_docs(scanned, res):
                 "Compliance portal -> AIS -> Download -> PDF; unlock it (PAN lowercase + DOB DDMMYYYY) and Save as PDF.")
         elif y["verdict"] == "UNKNOWN":
             add("error", f"FY {fy}: dividend figure not found in the ITR", "Upload the ITR JSON for AY " + next_fy(fy) + " (same page as the PDF).")
-    fys = sorted({r["fy"] for r in res.get("rows", [])})
-    if fys:
-        y0, y1 = int(fys[0][:4]), int(fys[-1][:4])
-        for y in range(y0, y1 + 1):
+    rows = res.get("rows", [])
+    for broker in sorted({r["broker"] for r in rows}):
+        fys = sorted({r["fy"] for r in rows if r["broker"] == broker})
+        for y in range(int(fys[0][:4]), int(fys[-1][:4]) + 1):
             fy = f"{y}-{(y + 1) % 100:02d}"
             if fy not in fys:
-                add("warn", f"No dividends found for FY {fy}", "Is the broker report for that year missing? Upload it if dividends were received.")
-    broker_pdf_fys = {s.get("period", "").replace("FY ", "") for s in scanned if s.get("kind") == "broker-pdf"}
+                add("warn", f"No {broker} dividends found for FY {fy}",
+                    f"Is the {broker} report for that year missing? Upload it if dividends were received.")
+    have_pdf = {s.get("period", "").replace("FY ", "") for s in scanned if s.get("kind") == "broker-pdf"}
     for y in res.get("years", []):
-        if y["verdict"] in DECLARE and y["fy"] not in broker_pdf_fys:
-            add("warn", f"Broker report PDF for FY {y['fy']} (for the ZIP)",
-                "Open the broker xlsx in Excel/Numbers -> File -> Save as PDF (the 'US Stocks' sheet is enough) and upload it.")
+        if y["verdict"] in DECLARE and "INDmoney" in (y.get("by_broker") or {}) and y["fy"] not in have_pdf:
+            add("warn", f"INDmoney report PDF for FY {y['fy']} (for the ZIP)",
+                "Open the INDmoney xlsx in Excel/Numbers -> File -> Save as PDF (the 'US Stocks' sheet is enough) and upload it.")
+        for k, inr in (y.get("other_income") or {}).items():
+            add("warn", f"FY {y['fy']}: foreign {k.split()[-1]} ₹{inr:,.2f} ({k.split()[0]}) is not in the dividend check or statement",
+                "It is undisclosed foreign income too if your ITR didn't include it. To cover it, add a Form 1 I1 row "
+                "(type: Interest) or ask a CA; this tool only computes dividends.")
+    if any(r["broker"] == "Vested" for r in rows):
+        add("info", "Vested converts at the RBI reference rate, not the SBI TT buying rate Rule 115 asks for",
+            "Usually under 1% apart. The statement says which rate each broker used; a CA may ask for SBI TT reconversion.")
     if "fai" not in kinds:
         add("info", "Foreign Assets Information PDFs (CY 2022 onwards) - optional, strengthens the ZIP",
             "Compliance portal home -> Reports -> Foreign Assets Information -> year -> Download PDF (unlock as for AIS). Missing years are normal.")
-    odd = rate_check(res.get("rows", []))
+    odd = rate_check(rows)
     if odd:
-        add("warn", "More than one exchange rate in a month (Rule 115 uses one SBI rate per month)", json.dumps(odd))
+        add("warn", "More than one exchange rate in a month for the same broker (Rule 115 uses one rate per month)", json.dumps(odd))
     for w in res.get("warnings", []):
         if "encrypted" not in w:  # already flagged per file above
             add("error" if w.startswith("!!") else "warn", w)
@@ -128,16 +137,27 @@ def state():
         res = dict(years=[], rows=[], warnings=[f"analysis failed: {e}"])
     for y in res["years"]:
         y["suggest"] = y["verdict"] in DECLARE
+    try:  # Schedule FA tab: every uploaded ITR PDF
+        fa = fa_report([f for f, s in zip(files, scanned) if s.get("kind") == "itr" and f.lower().endswith(".pdf")])
+    except (Exception, SystemExit) as e:
+        fa = [dict(file="", form="", ay="", owner="", fa=None, error=str(e))]
+    fa = sorted((dict(r, file=mask_name(r["file"])) for r in fa), key=lambda r: (r["owner"], r["ay"] or ""))
     return dict(files=[dict(s, display=mask_name(s["file"]), dup_of=mask_name(s["dup_of"])) for s in scanned], years=res["years"],
-                missing=missing_docs(scanned, res), deadline="2026-12-31")
+                missing=missing_docs(scanned, res), fa=fa, deadline="2026-12-31")
 
 
 def label(s):
     return re.sub(r"[^A-Za-z0-9-]+", "_", s).strip("_")
 
 
-def entry_guide(name, declared, total, payable):
+def income_type(brokers):
+    """Form 1 I1 'Type of income' text; portal rejects > < &."""
+    return "Dividend - US listed shares and ETFs" + (f" (via {', '.join(brokers)})" if brokers else "")
+
+
+def entry_guide(name, declared, total, payable, split=None):
     rows = list(declared.items())
+    split = split or {}
     head = "| Field | " + " | ".join(f"Row {i}" for i in range(1, len(rows) + 1)) + " |"
     line = lambda k, vals: f"| {k} | " + " | ".join(vals) + " |"
     return "\n".join([
@@ -150,9 +170,10 @@ def entry_guide(name, declared, total, payable):
         head, "|---|" + "---|" * len(rows),
         line("Previous year", [fy for fy, _ in rows]),
         line("Residential status", ["Resident"] * len(rows)),
-        line("Type of income", ["Dividend - US listed shares and ETFs"] * len(rows)),
+        line("Type of income", [income_type(list(split.get(fy, {}))) for fy, _ in rows]),
         line("Country", ["United States Of America"] * len(rows)),
         line("Amount (INR)", [str(v) for _, v in rows]),
+        line("(split, not entered)", [" + ".join(f"{b} {x:.2f}" for b, x in split.get(fy, {}).items()) or "-" for fy, _ in rows]),
         "Attach Supporting Documents: FAST-DS_Form1_Supporting.zip",
         "## Expected Parts C & D",
         f"4(ii) {total} · 4(iii) {total} · 4(iv)-(vi) 0 · 5 {payable} · 6 0 · 7 {payable}",
@@ -171,7 +192,7 @@ def build(fys):
     res = analyze(files)
     seen = {}
     scanned = {f: scan_file(f, seen) for f in files}
-    report = next((f for f, s in scanned.items() if s.get("kind", "").startswith("broker-") and f.endswith(".xlsx")), None)
+    report = next((f for f, s in scanned.items() if s.get("kind") in ("broker-us-stocks", "broker-consolidated", "broker-vested")), None)
     if not report:
         raise ValueError("upload the broker xlsx first")
     if not fys:
@@ -181,23 +202,25 @@ def build(fys):
     ais_div = {fy: res["ais"][fy] for fy in fys if fy in res["ais"]}
     stmt = os.path.join(OUT, "01_Computation_Statement_FAST-DS_Form1.pdf")
     declared, total, payable = build_statement(res["rows"], fys, info["name"], info["pan"], stmt, itr_div, ais_div)
+    split = {y["fy"]: y["by_broker"] for y in res["years"] if y["fy"] in fys}
     items, notes = [("Computation_Statement", stmt)], []
     for fy in fys:
-        b = [f for f, s in scanned.items() if s.get("kind") == "broker-pdf" and s.get("period") == f"FY {fy}"]
+        if "INDmoney" in split.get(fy, {}):  # shortcut: Vested evidence not attached yet (out of scope for now)
+            b = [f for f, s in scanned.items() if s.get("kind") == "broker-pdf" and s.get("period") == f"FY {fy}"]
+            items += [(f"Broker_US_Stocks_Report_FY{fy}", f) for f in b[:1]]
+            if not b:
+                notes.append(f"No INDmoney report PDF for FY {fy} in the ZIP")
         a = [f for f, s in scanned.items() if s.get("kind") == "ais" and s.get("period") == f"FY {fy}"]
-        items += [(f"Broker_US_Stocks_Report_FY{fy}", f) for f in b[:1]]
         items += [(f"AIS_FY{fy}", f) for f in a[:1]]
-        if not b:
-            notes.append(f"No broker report PDF for FY {fy} in the ZIP")
         if not a:
             notes.append(f"No AIS PDF for FY {fy} in the ZIP")
     items += [(f"Foreign_Assets_Information_{label(os.path.splitext(os.path.basename(f))[0])}", f)
               for f, s in scanned.items() if s.get("kind") == "fai"]
     zpath = os.path.join(OUT, "FAST-DS_Form1_Supporting.zip")
     size, audit = build_zip(zpath, items)
-    guide = entry_guide(info["name"], declared, total, payable)
+    guide = entry_guide(info["name"], declared, total, payable, split)
     open(os.path.join(OUT, "00_Form1_Entry_Guide.md"), "w").write(guide)
-    return dict(declared=declared, total=total, payable=payable, notes=notes, guide=guide,
+    return dict(declared=declared, split=split, total=total, payable=payable, notes=notes, guide=guide,
                 zip_mb=round(size / 1048576, 2), zip_ok=size <= ZIP_LIMIT,
                 audit=[dict(name=n, pages=p, encrypted=e, text=t) for n, p, e, t in audit])
 
@@ -286,7 +309,8 @@ def main():
     p.add_argument("--no-browser", action="store_true")
     a = p.parse_args()
     reset()
-    srv = HTTPServer(("127.0.0.1", a.port), H)
+    # threaded: browsers keep idle pre-connected sockets open, which would block a single-threaded server
+    srv = ThreadingHTTPServer(("127.0.0.1", a.port), H)
     url = f"http://127.0.0.1:{a.port}/"
     print(f"FAST-DS UI on {url}  (Ctrl+C to stop - uploaded files are deleted on exit)")
     if not a.no_browser:

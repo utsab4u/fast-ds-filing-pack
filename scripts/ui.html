@@ -36,6 +36,9 @@
   pre { background:#f0f2f5; padding:12px; border-radius:8px; overflow:auto; font-size:12.5px; white-space:pre-wrap }
   ol li, ul li { margin:3px 0 } .row { display:flex; gap:10px; align-items:center; flex-wrap:wrap }
   .hidden { display:none } a { color:var(--acc) }
+  .tabs { display:flex; gap:4px; margin:16px 0 0; border-bottom:2px solid var(--line) }
+  .tabs button { background:none; color:var(--mute); border-radius:8px 8px 0 0; padding:10px 16px; font-weight:600; margin-bottom:-2px; border-bottom:2px solid transparent }
+  .tabs button[aria-selected="true"] { color:var(--acc); border-bottom-color:var(--acc); background:var(--card) }
   #toast { position:fixed; bottom:18px; left:50%; transform:translateX(-50%); background:#1d2330; color:#fff; padding:10px 16px; border-radius:8px; font-size:14px; display:none }
 </style>
 </head>
@@ -50,6 +53,12 @@
     You do every portal action yourself. Never share your login. Form 1 can be refiled only until Form 2 is issued, and nothing you pay is refundable.
   </div>
 
+  <nav class="tabs" role="tablist">
+    <button role="tab" data-tab="pack" aria-selected="true">Form 1 filing pack</button>
+    <button role="tab" data-tab="fa" aria-selected="false">Schedule FA · brokers in ITRs <span class="badge b-other" id="fa-count">0</span></button>
+  </nav>
+
+  <div id="tab-pack" role="tabpanel">
   <section class="card">
     <h2>What is this?</h2>
     <details open><summary>FAST-DS in one minute</summary>
@@ -62,7 +71,7 @@
     <details><summary>How the check works</summary>
       <p>For each financial year the tool compares three numbers:</p>
       <ul>
-        <li><b>Foreign dividends</b> from your broker report, converted at the SBI TT buying rate of the previous month-end (Rule 115).</li>
+        <li><b>Foreign dividends</b> from your broker report, converted at the previous month-end rate (Rule 115 asks for the SBI TT buying rate; INDmoney uses it, Vested uses the RBI reference rate). With several brokers, the year's total is the sum across brokers and the table shows the split.</li>
         <li><b>Dividends you returned</b> in the ITR (Schedule OS), plus Schedule FSI if present.</li>
         <li><b>Indian dividends in your AIS</b>. AIS only knows Indian dividends.</li>
       </ul>
@@ -91,7 +100,7 @@
     <h2><span class="n">1</span>Upload your documents</h2>
     <table>
       <tr><th>Document</th><th>For</th><th>Where to get it</th><th>Status</th></tr>
-      <tr><td>Broker US-stocks tax report (xlsx)</td><td>Every FY since the account opened</td><td>INDmoney / Vested app → Tax reports. Consolidated report also works.</td><td id="st-broker"></td></tr>
+      <tr><td>Broker US-stocks tax report (xlsx)</td><td>Every FY since the account opened</td><td><b>INDmoney:</b> app → Tax reports → US stocks xlsx (consolidated report also works).<br><b>Vested:</b> the <code>Summary-…-Vested Finance.xlsx</code> for each FY (from Vested's tax documents).</td><td id="st-broker"></td></tr>
       <tr><td>ITR PDF (or JSON)</td><td>Every AY since the account opened</td><td>e-File → Income Tax Returns → View Filed Returns → download form. If the PDF saves as 0 bytes, use JSON.</td><td id="st-itr"></td></tr>
       <tr><td>AIS PDF, <b>unlocked</b></td><td>Each FY being checked</td><td>AIS → Download → PDF. Open with PAN lowercase + DOB <code>DDMMYYYY</code>, then Print → Save as PDF. AIS JSON is encrypted and won't work.</td><td id="st-ais"></td></tr>
       <tr><td>Broker report <b>PDF</b> export</td><td>Each FY you declare (for the ZIP)</td><td>Open the xlsx in Excel/Numbers → Save as PDF.</td><td id="st-bpdf"></td></tr>
@@ -146,6 +155,17 @@
       </ol>
     </details>
   </section>
+  </div>
+
+  <div id="tab-fa" role="tabpanel" class="hidden">
+    <section class="card">
+      <h2>Schedule FA: foreign brokers and holdings in each ITR</h2>
+      <p class="mute">Read from every uploaded ITR PDF (ITR-2/3; ITR-1/4 have no Schedule FA). A2 = broker/custodial accounts, A1 = bank accounts,
+        A3 = holdings. Account numbers are masked. Compare these with your broker reports: a broker you used but that isn't listed in a year's A2 is a missing Schedule FA entry.</p>
+      <div class="row"><button id="fa-pick">Upload ITR PDFs…</button><span class="mute">Uses the same uploads as the filing pack tab.</span></div>
+    </section>
+    <div id="fa"></div>
+  </div>
 
   <div class="row" style="justify-content:flex-end"><button class="danger" id="reset">Delete all uploaded files &amp; outputs</button></div>
 </main>
@@ -155,7 +175,7 @@
 const $ = s => document.querySelector(s);
 const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 const inr = n => "₹" + Number(n).toLocaleString("en-IN");
-const KIND = { "broker-us-stocks":"Broker report (xlsx)", "broker-consolidated":"Broker consolidated report (xlsx)", "broker-pdf":"Broker report PDF (for ZIP)",
+const KIND = { "broker-us-stocks":"Broker report (xlsx)", "broker-consolidated":"Broker consolidated report (xlsx)", "broker-pdf":"Broker report PDF (for ZIP)", "broker-vested":"Vested report (xlsx)",
   "itr":"ITR (PDF)", "itr-json":"ITR (JSON)", "ais":"AIS", "fai":"Foreign Assets Information", "form1-preview":"Form 1 preview",
   "pdf-other":"Unrecognised PDF", "xlsx-other":"Unrecognised xlsx", "json":"Unrecognised JSON", "other":"Unrecognised" };
 let S = null, override = {};  // fy -> user's tick, else the suggested verdict decides
@@ -177,6 +197,9 @@ async function refresh() {
   render();
 }
 
+const money = x => "₹" + Number(x).toLocaleString("en-IN", { maximumFractionDigits:2 });
+const split = y => Object.entries(y.by_broker || {}).map(([b, x]) => `${esc(b)} ${money(x)}`).join("<br>")
+  + Object.entries(y.other_income || {}).map(([k, x]) => `<br><span style="color:var(--amb)">+ ${esc(k)} ${money(x)} (not included)</span>`).join("");
 function status(n, need) { return n ? `<span class="badge b-YES">✓ ${n}</span>` : need ? `<span class="badge b-NO">missing</span>` : `<span class="badge b-other">none</span>`; }
 
 function render() {
@@ -193,7 +216,7 @@ function render() {
       const kind = f.kind || "";
       const bad = kind.includes("ENCRYPTED") || kind.startsWith("error");
       const det = [f.form, f.itr_dividends && `dividends ${f.itr_dividends}`, f.schedule_fa && `Schedule FA: ${f.schedule_fa}`, f.dup_of && `duplicate of ${f.dup_of}`].filter(Boolean).join(" · ");
-      return `<tr><td>${esc(f.display)}</td><td>${bad ? `<span class="badge b-NO">${esc(kind)}</span>` : esc(KIND[kind] || kind)}</td>
+      return `<tr><td>${esc(f.display)}</td><td>${bad ? `<span class="badge b-NO">${esc(kind)}</span>` : esc((KIND[kind] || kind) + (kind === "broker-pdf" && f.broker ? ` · ${f.broker}` : ""))}</td>
         <td>${esc([f.owner, f.pan || f.owner_pan].filter(x => x && x !== "?").join(" · "))}</td><td>${esc(f.period)}</td><td class="mute">${esc(det)}</td>
         <td><button class="x" title="Remove" data-rm="${esc(f.file)}">✕</button></td></tr>`;
     }).join("") + `</table>`;
@@ -205,12 +228,12 @@ function render() {
     ms.map(m => `<div class="flag ${m.level}"><b>${{error:"Missing / blocking", warn:"Check", info:"Note"}[m.level]}: ${esc(m.title)}</b>${m.how ? `<span>${esc(m.how)}</span>` : ""}</div>`).join("");
 
   $("#years").innerHTML = !S.years.length ? `<p class="mute">No years yet. Upload the broker report and ITRs.</p>` :
-    `<table><tr><th>Declare</th><th>FY</th><th class="num">Foreign dividends</th><th>Verdict</th><th class="num">Undeclared</th><th>ITR</th><th>Why</th></tr>` +
+    `<table><tr><th>Declare</th><th>FY</th><th class="num">Foreign dividends</th><th>By broker</th><th>Verdict</th><th class="num">Undeclared</th><th>ITR</th><th>Why</th></tr>` +
     S.years.map(y => {
       const cls = y.verdict.startsWith("LIKELY") ? "b-LIKELY" : ["YES","NO","PARTIAL"].includes(y.verdict) ? "b-" + y.verdict : "b-other";
       const can = y.foreign > 0;
       return `<tr><td><input type="checkbox" data-fy="${esc(y.fy)}" ${isTicked(y) ? "checked" : ""} ${can ? "" : "disabled"}></td>
-        <td style="white-space:nowrap"><b>${esc(y.fy)}</b></td><td class="num">${inr(y.foreign)}</td><td><span class="badge ${cls}">${esc(y.verdict)}</span></td>
+        <td style="white-space:nowrap"><b>${esc(y.fy)}</b></td><td class="num">${inr(y.foreign)}</td><td class="mute" style="white-space:nowrap">${split(y)}</td><td><span class="badge ${cls}">${esc(y.verdict)}</span></td>
         <td class="num">${y.undeclared ? inr(y.undeclared) : "–"}</td><td class="mute">${esc(y.itr)}</td><td class="mute">${esc(y.reason)}</td></tr>`;
     }).join("") + `</table>`;
 
@@ -220,7 +243,51 @@ function render() {
   $("#build").disabled = !sel.length;
   $("#buildhint").textContent = !sel.length ? "Tick at least one year." :
     `${sel.length} year(s), about ${inr(tot)} declared and ${inr(Math.round(tot * 0.6))} payable` + (blocking ? ` · ${blocking} blocking item(s) above. You can still build a draft.` : "");
+  renderFA();
 }
+
+function renderFA() {
+  const list = S.fa || [];
+  $("#fa-count").textContent = list.length;
+  if (!list.length) { $("#fa").innerHTML = `<section class="card"><p class="mute">No ITR PDFs uploaded yet.</p></section>`; return; }
+  const rupee = n => n == null ? "–" : "₹" + Number(n).toLocaleString("en-IN");
+  const accts = (rows, label) => !rows.length ? `<p class="mute">${label}: none listed</p>` :
+    `<h3>${label}</h3><table><tr><th>Institution</th><th>Country</th><th>Account</th><th>Opened</th><th class="num">Peak</th><th class="num">Closing</th><th>Paid/credited</th></tr>` +
+    rows.map(a => `<tr><td><b>${esc(a.institution)}</b></td><td>${esc(a.country)}</td><td>${esc(a.account)}</td><td>${esc(a.opened)}</td>
+      <td class="num">${rupee(a.peak)}</td><td class="num">${rupee(a.closing)}</td><td>${a.nature ? esc(a.nature) + " " + rupee(a.amount) : "none"}</td></tr>`).join("") + `</table>`;
+  $("#fa").innerHTML = list.map(r => {
+    const fa = r.fa, head = `<h2>${esc(r.form)} · AY ${esc(r.ay)} · ${esc(r.owner)}${fa ? ` · Schedule FA for calendar year ${esc(fa.cy)}` : ""}</h2><p class="mute">${esc(r.file)}</p>`;
+    if (r.error) return `<section class="card"><div class="flag warn"><b>Couldn't read Schedule FA</b><span>${esc(r.error)}</span></div></section>`;
+    if (!fa) return `<section class="card">${head}<p class="mute">No Schedule FA in this return (ITR-1/4 don't have one). If foreign assets were held this year, that itself is the gap.</p></section>`;
+    const eq = fa.equity, flags = [];
+    if (eq.length && !fa.custodial.length) flags.push(["warn", "Holdings listed (A3) but no broker/custodial account (A2)", "The account the shares were held in should also be in A2."]);
+    if (!eq.length && !fa.custodial.length && !fa.bank.length) flags.push(["info", "Schedule FA is present but empty", "Fine if nothing was held abroad in this calendar year. Otherwise every broker account and holding is missing."]);
+    const ent = {}; eq.forEach(e => ent[e.entity] = (ent[e.entity] || 0) + 1);
+    return `<section class="card">${head}
+      ${flags.map(([l, t, h]) => `<div class="flag ${l}"><b>${esc(t)}</b><span>${esc(h)}</span></div>`).join("")}
+      ${accts(fa.custodial, "Broker / custodial accounts (A2)")}${accts(fa.bank, "Bank accounts (A1)")}
+      <h3>Holdings (A3)</h3>
+      ${!eq.length ? `<p class="mute">none listed</p>` : `
+      <div class="kpis">
+        <div class="kpi"><div class="l">Lots / entities</div><div class="v">${eq.length} / ${Object.keys(ent).length}</div></div>
+        <div class="kpi"><div class="l">Initial value</div><div class="v">${rupee(eq.reduce((s, e) => s + e.initial, 0))}</div></div>
+        <div class="kpi"><div class="l">Closing value (31 Dec)</div><div class="v">${rupee(eq.reduce((s, e) => s + (e.closing || 0), 0))}</div></div>
+      </div>
+      <details><summary>All ${eq.length} lots</summary>
+        <table><tr><th>Entity</th><th>Type</th><th>Acquired</th><th class="num">Initial</th><th class="num">Peak</th><th class="num">Closing</th><th class="num" title="Income paid and/or sale proceeds: blank cells vanish from PDF text, so a single value can be either">Other ⓘ</th></tr>
+        ${eq.map(e => `<tr><td>${esc(e.entity)}</td><td>${esc(e.nature)}</td><td>${esc(e.acquired)}</td><td class="num">${rupee(e.initial)}</td>
+          <td class="num">${rupee(e.peak)}</td><td class="num">${rupee(e.closing)}</td><td class="num">${e.other.map(rupee).join(" / ") || "–"}</td></tr>`).join("")}
+        </table></details>`}
+    </section>`;
+  }).join("");
+}
+
+document.querySelectorAll(".tabs button").forEach(b => b.onclick = () => {
+  document.querySelectorAll(".tabs button").forEach(x => x.setAttribute("aria-selected", x === b));
+  $("#tab-pack").classList.toggle("hidden", b.dataset.tab !== "pack");
+  $("#tab-fa").classList.toggle("hidden", b.dataset.tab !== "fa");
+});
+$("#fa-pick").onclick = () => $("#file").click();
 
 async function upload(files) {
   for (const f of files) {
@@ -272,8 +339,9 @@ function showResult(r) {
       <div class="kpi"><div class="l">Amount to pay (item 7)</div><div class="v">${inr(r.payable)}</div></div>
     </div>
     <h3>Form 1 · I1 rows to enter</h3>
-    <table><tr><th>Previous year</th><th>Residential status</th><th>Type of income</th><th>Country</th><th class="num">Amount (INR)</th></tr>
-      ${Object.entries(r.declared).map(([fy, v]) => `<tr><td>${esc(fy)}</td><td>Resident</td><td>Dividend - US listed shares and ETFs</td><td>United States Of America</td><td class="num">${v.toLocaleString("en-IN")}</td></tr>`).join("")}
+    <table><tr><th>Previous year</th><th>Residential status</th><th>Type of income</th><th>Country</th><th class="num">Amount (INR)</th><th>Split (not entered)</th></tr>
+      ${Object.entries(r.declared).map(([fy, v]) => { const b = Object.keys(r.split[fy] || {});
+        return `<tr><td>${esc(fy)}</td><td>Resident</td><td>Dividend - US listed shares and ETFs${b.length ? " (via " + esc(b.join(", ")) + ")" : ""}</td><td>United States Of America</td><td class="num">${v.toLocaleString("en-IN")}</td><td class="mute">${split({ by_broker: r.split[fy] })}</td></tr>`; }).join("")}
     </table>
     <p class="mute">Expected Parts C &amp; D: 4(ii) ${r.total} · 4(iii) ${r.total} · 4(iv)–(vi) 0 · 5 ${r.payable} · 6 0 · 7 ${r.payable}</p>
     ${r.notes.map(n => `<div class="flag warn"><b>${esc(n)}</b><span>Upload it and build again, or attach it some other way.</span></div>`).join("")}

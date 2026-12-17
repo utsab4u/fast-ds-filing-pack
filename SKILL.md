@@ -28,7 +28,7 @@ P="$T/venv/bin/python"; S=<this skill dir>/scripts/fastds_pack.py
 $P $S selftest            # must print "selftest OK"
 ```
 
-**Browser UI (optional, for users who prefer clicking):** `cd <skill dir>/scripts && $P fastds_ui.py` → opens `http://127.0.0.1:8765`. It explains the scheme, takes uploads, flags missing/locked/duplicate documents, shows the per-FY verdicts (tick years to declare), and builds the statement PDF, ZIP and entry guide in the page. Local only; uploads are deleted on Ctrl+C or "Delete all".
+**Browser UI (optional, for users who prefer clicking):** `<skill dir>/run.sh` (first run sets up a venv in `~/.cache/fastds-venv`) → opens `http://127.0.0.1:8765`. Second tab "Schedule FA" lists each uploaded ITR's broker/bank accounts and holdings (same parser as `fa`). `run.sh <subcommand> ...` runs any `fastds_pack.py` subcommand with the same venv (e.g. `run.sh fa ~/Downloads/Form_pdf_*.pdf`). It explains the scheme, takes uploads, flags missing/locked/duplicate documents, shows the per-FY verdicts (tick years to declare), and builds the statement PDF, ZIP and entry guide in the page. Local only; uploads are deleted on Ctrl+C or "Delete all".
 
 ## Workflow (create a todo list with these phases)
 
@@ -38,7 +38,7 @@ Ask where the files are (usually `~/Downloads`), then `$P $S scan <files...>`.
 | Need | Per | How the user gets it |
 |---|---|---|
 | ITR PDFs (acknowledgement + full form) | every AY since the foreign account opened | e-File → Income Tax Returns → View Filed Returns → download form PDF |
-| Broker US-stocks tax report (xlsx) | every FY since opening | INDmoney/Vested app → tax reports. Consolidated report also works (`Dividend` sheet) |
+| Broker US-stocks tax report (xlsx) | every FY since opening, per broker | INDmoney app → tax reports (consolidated report also works, `Dividend` sheet). Vested: `Summary-<PAN>-<name>-FY<yr>-Vested Finance.xlsx` only (ignore the Form 67 / Schedule FA/FSI/TR files); gross = received USD × Vested's rate, which is the RBI reference rate, not SBI TT; also lists foreign interest, flagged but not computed |
 | AIS **PDF**, unlocked | each FY being checked | AIS → Download → PDF; open with PAN lowercase + DOB `DDMMYYYY`, save an unlocked copy (Print → Save as PDF). **AIS JSON is encrypted** (AIS Utility only) — ask for PDF |
 | Foreign Assets Information, unlocked | CY 2022 → latest | Compliance Portal **home page → Reports → Foreign Assets Information** → year → Download PDF. Not inside the AIS/TIS tabs; same password format. Missing years are normal |
 
@@ -49,7 +49,7 @@ Ask (record answers): resident (ROR) in each declared year? any other foreign ho
 
 1. `$P $S dividends <broker xlsx...> --csv $T/divs.csv` → per-FY foreign dividends, US tax, and the Rule 115 check (one SBI rate per month). Investigate any "!!" line.
 2. `$P $S ais <AIS pdfs...>` → Indian dividends per FY (SFT-015 + TDS-194 entries not already in SFT).
-3. `scan` on the ITRs gives `itr_dividends`, Schedule FA rows, and `fsi_country`.
+3. `scan` on the ITRs gives `itr_dividends`, Schedule FA rows, and `fsi_country`. `$P $S fa <ITR PDFs...> [--json]` lists each ITR's Schedule FA: broker/custodial (A2) and bank (A1) accounts with institution, masked account, opening date, peak/closing, plus A3 holdings. Use it to spot a broker account missing from Schedule FA (e.g. a Vested DriveWealth account not listed).
 4. Decide per FY:
 
 | Evidence | Verdict |
