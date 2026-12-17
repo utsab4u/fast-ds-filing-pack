@@ -1,0 +1,8 @@
+__pycache__/
+.DS_Store
+# personal tax documents and generated packs (contain PAN, accounts) - never commit
+*.pdf
+*.xlsx
+*.xls
+*.zip
+*.json
