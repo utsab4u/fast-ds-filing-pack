@@ -188,10 +188,10 @@ def cmd_scan(a):
 
 # ---------------------------------------------------------------- dividends
 def _vested_rows(wb):
-    """Vested 'Transaction History': (dividends, other income). Gross INR = USD received x Vested's rate (matches its Summary)."""
+    """Vested 'Transaction History': (dividends, other income incl. sales). Gross INR = USD received x Vested's rate (matches its Summary)."""
     rows, other, sec = [], [], None
     for r in wb["Transaction History"].iter_rows(values_only=True):
-        c = list(r[:8]) + [None] * (8 - len(r[:8]))
+        c = list(r[:11]) + [None] * (11 - len(r[:11]))
         if c[0] in ("Dividends", "Interest Income", "SLIP Income") or str(c[0]).endswith("Gains (Losses)"):
             sec = c[0]
             continue
@@ -204,7 +204,20 @@ def _vested_rows(wb):
             usd, rate = float(c[1]), float(c[2] if sec == "Interest Income" else c[4])  # SLIP: date, USD, tax, net, rate, INR
             other.append(dict(fy=fy_of(str(c[0])), date=str(c[0])[:10], kind=sec.split()[0].title(), usd=usd,
                               inr=usd * rate, broker="Vested"))
+        elif str(sec).endswith("Gains (Losses)") and DATE_RE.match(str(c[4])):
+            # Security, qty, acquired, buy price, sold, sell price, proceeds USD, cost USD, gain USD (often blank), rate, gain INR (often blank)
+            usd, rate = float(c[6]) - float(c[7]), float(c[9])
+            other.append(dict(fy=fy_of(str(c[4])), date=str(c[4])[:10], kind="Capital gain", usd=usd, inr=usd * rate, broker="Vested",
+                              company=str(c[0]).strip(), term=sec.split()[0], acquired=str(c[2])[:10], qty=float(c[1]),
+                              proceeds=float(c[6]), cost=float(c[7]), rate=rate))
     return rows, other
+
+
+def net_gain(sales):
+    """One FY's taxable foreign capital gain (INR): short-term loss offsets any gain, long-term loss only long-term gain (s.70)."""
+    st = sum(s["inr"] for s in sales if s["term"] == "Short")
+    lt = sum(s["inr"] for s in sales if s["term"] == "Long")
+    return max(0.0, st + max(lt, 0.0))
 
 
 def extract_dividends(path):
@@ -219,12 +232,27 @@ def extract_dividends(path):
         return [], info  # not a dividend report (e.g. Vested Form 67 / Schedule FA helper xlsx)
     sheet = "US Stocks" if "US Stocks" in wb.sheetnames else "Dividend"
     ws = wb[sheet]
-    rows, in_sec = [], False
+    rows, in_sec, cg = [], False, None
     for r in ws.iter_rows(values_only=True):
         v = [x for x in r if x not in (None, "")]
         if not v:
             continue
         s = str(v[0])
+        if s.startswith(("Short-term (", "Long-term (")):
+            cg = s.split("-")[0]
+            continue
+        if cg and s == "Total":
+            cg = None
+            continue
+        if cg and len(v) >= 17 and DATE_RE.match(str(v[1])) and DATE_RE.match(str(v[2])):
+            # name, sold, bought, qty, sell/buy per unit, sell/buy total US$, 2 expenses US$, sell/buy rate, sell/buy INR,
+            # 2 expenses INR, [long-term: indexed cost], taxable gain INR, broker - sale and purchase use their own months' rates
+            gain = v[-2] if isinstance(v[-1], str) else v[-1]
+            info["other_income"].append(dict(fy=fy_of(str(v[1])), date=str(v[1])[:10], kind="Capital gain", usd=float(v[6]) - float(v[7]),
+                                             inr=float(gain), broker="INDmoney", company=str(v[0]).strip(), term=cg,
+                                             acquired=str(v[2])[:10], qty=float(v[3]), proceeds=float(v[6]), cost=float(v[7]),
+                                             rate=f"{v[10]}/{v[11]}"))
+            continue
         if s.startswith(("Dividend (", "Dividends From US")):
             in_sec = True
             continue
@@ -350,6 +378,8 @@ def classify(foreign, itr_div, ais_indian, fsi_os=None, tol=1):
         return "N/A", 0, 0, "no foreign dividends this year"
     if fsi_os and fsi_os >= foreign - tol:
         return "YES", foreign, 0, f"Schedule FSI (Other Sources) shows {fsi_os}"
+    if fsi_os:  # FSI is direct evidence of what was offered; beats the AIS arithmetic
+        return "PARTIAL", fsi_os, foreign - fsi_os, f"Schedule FSI (Other Sources) shows {fsi_os:,} of foreign {foreign:,}"
     if itr_div is None:
         return "UNKNOWN", 0, 0, "ITR dividend figure not found"
     if ais_indian is None:
@@ -403,15 +433,17 @@ def itr_facts(path):
         ay = f"{y}-{(y + 1) % 100:02d}"
     else:
         ay = None
-    div = re.search(r"Dividends?, Gross.*?1a\s+([\d,]+)", t) or re.search(r"^\s*\d? ?Dividend\s+([\d,]+)\s*$", t, re.M)
-    fsi = re.search(r"(?is)schedule fsi\s*-?\s*details of income from outside india(.*?)schedule tr\s*-?\s*summary", t)
-    num = lambda rx: (lambda m: int(m.group(1).replace(",", "")) if m else 0)(re.search(rx, fsi.group(1))) if fsi else None
+    # AY 2022-23 and older print "Dividends Gross" (no comma)
+    div = re.search(r"Dividends?,? Gross.*?1a\s+([\d,]+)", t) or re.search(r"^\s*\d? ?Dividend\s+([\d,]+)\s*$", t, re.M)
+    fsi = re.search(r"(?is)schedule fsi\W+details of income from outside india(.*?)schedule tr\b", t)
+    # one FSI block per country/TIN row, so sum them; ITR-3 numbers heads differently (v Other Sources, iv Capital Gains)
+    num = lambda rx: sum(int(x.replace(",", "")) for x in re.findall(rx, fsi.group(1), re.M)) if fsi else None
     pans = Counter(m.group(0)[:10] for m in re.finditer(r"[A-Z]{5}\d{4}[A-Z](?=\d|\b)", t))
     form = re.search(r"\b(ITR-?\s?[1-4])\b", t)
     return dict(ay=ay, form=form.group(1).replace(" ", "").replace("-", "") if form else "", filed=filed,
                 owner=mask(pans.most_common(1)[0][0]) if pans else "?",
                 div=int(div.group(1).replace(",", "")) if div else None,
-                fsi_os=num(r"iv\s+Other Sources\s+([\d,]+)"), fsi_cg=num(r"iii\s+Capital Gain\s+([\d,]+)"))
+                fsi_os=num(r"^\s*[ivx]+\s+Other Sources\s+([\d,]+)"), fsi_cg=num(r"^\s*[ivx]+\s+Capital Gains?\s+([\d,]+)"))
 
 
 def analyze(files):
@@ -419,6 +451,8 @@ def analyze(files):
     from collections import Counter
     itrs, ais, owners, warn = {}, {}, Counter(), []
     rows, xowners, other = load_dividends([f for f in files if f.lower().endswith(".xlsx")])
+    gains = [r for r in other if r["kind"] == "Capital gain"]
+    other = [r for r in other if r["kind"] != "Capital gain"]
     foreign, by_broker, other_by = defaultdict(float), defaultdict(lambda: defaultdict(float)), defaultdict(lambda: defaultdict(float))
     for r in rows:
         foreign[r["fy"]] += r["inr"]
@@ -465,19 +499,36 @@ def analyze(files):
     if len(owners) > 1:
         warn.append(f"!! documents belong to different PANs: {dict(owners)} - results mix people")
     out = []
-    for fy in sorted(set(foreign) | set(itrs) | set(other_by)):
+    for fy in sorted(set(foreign) | set(itrs) | set(other_by) | {g["fy"] for g in gains}):
         it = itrs.get(fy, {})
+        gain = rup(net_gain([g for g in gains if g["fy"] == fy]))
         if not it:  # e.g. current year, return not filed yet
             v, dec, und, why = "NO RETURN", 0, 0, "no ITR supplied for this year (not filed yet?)"
         else:
             v, dec, und, why = classify(rup(foreign.get(fy, 0)), it.get("div"), ais.get(fy), it.get("fsi_os"))
-        if it.get("fsi_cg"):
+        div_v, div_dec, gain_und = v, dec, False
+        if gain and it:
+            # shortcut: only Schedule FSI counts as proof; a foreign gain returned in Schedule CG without FSI shows as undeclared - untick it then
+            cg = min(it.get("fsi_cg") or 0, gain)
+            why += f"; foreign capital gain {gain:,} vs Schedule FSI Capital Gain {it.get('fsi_cg') or 0:,}"
+            dec += cg
+            if cg < gain:
+                gain_und, und = True, und + gain - cg
+                v = "NO" if v in ("N/A", "NO") and not cg else v if v in ("LIKELY NO", "PARTIAL") else "PARTIAL"
+        elif it.get("fsi_cg"):
             why += f"; FSI lists {it['fsi_cg']} under Capital Gain (check CG schedule)"
+        oth = rup(sum(other_by[fy].values()))
+        oth_und = bool(oth and it) and (it.get("fsi_os") or 0) < rup(foreign.get(fy, 0)) + oth  # FSI must cover dividends + interest
+        if oth_und:
+            und += oth
+            why += f"; foreign interest/securities lending {oth:,} not in Schedule FSI"
+            v = "NO" if v == "N/A" else "PARTIAL" if v == "YES" else v
         out.append(dict(fy=fy, verdict=v, declared=dec, undeclared=und, foreign=rup(foreign.get(fy, 0)),
                         by_broker={b: round(x, 2) for b, x in sorted(by_broker[fy].items())},
                         other_income={k: round(x, 2) for k, x in sorted(other_by[fy].items()) if x},
+                        gain=gain, gain_undeclared=gain_und, div_verdict=div_v, div_offered=div_dec, other_undeclared=oth_und,
                         itr=f"{it.get('form', '-')} filed {it.get('filed', '-')}", reason=why))
-    return dict(years=out, rows=rows, other=other, itrs=itrs, ais=ais, owners=dict(owners), warnings=warn)
+    return dict(years=out, rows=rows, gains=gains, other=other, itrs=itrs, ais=ais, owners=dict(owners), warnings=warn)
 
 
 def cmd_check(a):
@@ -643,7 +694,10 @@ def cmd_fa(a):
 
 
 # ---------------------------------------------------------------- statement
-def build_statement(rows, fys, name, pan, out, itr_div=None, ais_div=None, note=None):
+def build_statement(rows, fys, name, pan, out, itr_div=None, ais_div=None, note=None, gains=(), offered=None, other=()):
+    """rows = dividend rows, gains = sale rows (kind 'Capital gain'), other = interest/SLIP rows; only years in fys are used.
+    offered = {fy: INR of that year's foreign dividends already returned in the ITR}; only the balance is declared.
+    Returns ({fy: amount declared}, total, payable)."""
     from reportlab.lib import colors
     from reportlab.lib.pagesizes import A4
     from reportlab.lib.styles import getSampleStyleSheet
@@ -668,14 +722,37 @@ def build_statement(rows, fys, name, pan, out, itr_div=None, ais_div=None, note=
         return t
 
     sel = [dict(r, broker=r.get("broker") or "INDmoney") for r in rows if r["fy"] in fys]  # old CSVs have no broker column
-    brokers = sorted({r["broker"] for r in sel})
+    gsel = [g for g in gains if g["fy"] in fys]
+    osel = [o for o in other if o["fy"] in fys]
+    brokers = sorted({r["broker"] for r in sel} | {g["broker"] for g in gsel} | {o["broker"] for o in osel})
     agg = {fy: [sum(r[k] for r in sel if r["fy"] == fy) for k in ("usd", "inr", "tax_inr")] for fy in fys}
-    declared = {fy: rup(agg[fy][1]) for fy in fys}
+    gain = {fy: rup(net_gain([g for g in gsel if g["fy"] == fy])) for fy in fys}
+    intr = {fy: rup(sum(o["inr"] for o in osel if o["fy"] == fy)) for fy in fys}
+    offered = {fy: min((offered or {}).get(fy, 0), rup(agg[fy][1])) for fy in fys}
+    div = {fy: rup(agg[fy][1]) - offered[fy] for fy in fys}
+    declared = {fy: div[fy] + gain[fy] + intr[fy] for fy in fys}
     total = sum(declared.values())
     tax = total * 0.30
     payable = rup(total * 0.60)
     assert total > 0 and payable == rup(2 * tax), "payable must be 30% tax + equal amount"
     assert total <= 1_00_00_000, "Category 1 cap exceeded (Rs 1 crore) - scheme not available"
+    summary = []
+    for fy in fys:
+        if div[fy]:
+            summary.append([fy, "Dividend", "United States of America", f"{agg[fy][0]:.2f}", f"{agg[fy][1]:.2f}", f"{rup(agg[fy][1]):,}"])
+        if div[fy] and offered[fy]:
+            summary.append([fy, "Less: in ITR", "Schedule FSI", "", "", f"-{offered[fy]:,}"])
+        if gain[fy]:
+            g = [x for x in gsel if x["fy"] == fy]
+            summary.append([fy, "Capital gain", "United States of America", f"{sum(x['usd'] for x in g):.2f}",
+                            f"{sum(x['inr'] for x in g):.2f}", f"{gain[fy]:,}"])
+        if intr[fy]:
+            o = [x for x in osel if x["fy"] == fy]
+            summary.append([fy, "Interest", "United States of America", f"{sum(x['usd'] for x in o):.2f}",
+                            f"{sum(x['inr'] for x in o):.2f}", f"{intr[fy]:,}"])
+    source = ", ".join(k for k, on in (("cash dividends on", sel), ("gains on sale of", gsel)) if on)
+    source = (source + " US-listed shares/ETFs" if source else "") + (" and " if source and osel else "") + \
+        ("interest on uninvested cash and securities lending income" if osel else "")
 
     el = [Paragraph("Statement of Computation of Undisclosed Foreign Income", ss["Title"]),
           Paragraph("Foreign Assets of Small Taxpayers Disclosure Scheme, 2026 (Finance Act 2026, Chapter IV) - Form 1, Annexure I1", B),
@@ -683,14 +760,12 @@ def build_statement(rows, fys, name, pan, out, itr_div=None, ais_div=None, note=
           tbl([["Declarant", name], ["PAN", pan],
                ["Residential status (each previous year)", "Resident (other than not ordinarily resident)"],
                ["Nature of declaration", "Undisclosed foreign income - s.133 Table Sl. No. 1 (Form 1 Part B, type 2)"],
-               ["Source of income", "Cash dividends on US-listed shares/ETFs held in foreign custodial (brokerage) account(s) via "
-                + ", ".join(brokers)]],
+               ["Source of income", source[0].upper() + source[1:] + " - foreign custodial (brokerage) account(s) via " + ", ".join(brokers)]],
               [60, 110]),
           Spacer(1, 5 * mm), Paragraph("1. Summary of income declared", H),
           tbl([["Previous year", "Nature of income", "Country", "Gross (US$)", "Gross (INR)", "Amount declared (INR)"]]
-              + [[fy, "Dividend", "United States of America", f"{agg[fy][0]:.2f}", f"{agg[fy][1]:.2f}", f"{declared[fy]:,}"] for fy in fys]
-              + [["Total", "", "", "", "", f"{total:,}"]], [24, 24, 38, 22, 24, 38], bold_last=True)]
-    if len(brokers) > 1:
+              + summary + [["Total", "", "", "", "", f"{total:,}"]], [24, 24, 38, 22, 24, 38], bold_last=True)]
+    if len({r["broker"] for r in sel}) > 1:
         split = [[fy, b, f"{sum(r['usd'] for r in sel if (r['fy'], r['broker']) == (fy, b)):.2f}",
                   f"{sum(r['inr'] for r in sel if (r['fy'], r['broker']) == (fy, b)):.2f}"]
                  for fy in fys for b in brokers if any((r["fy"], r["broker"]) == (fy, b) for r in sel)]
@@ -715,14 +790,45 @@ def build_statement(rows, fys, name, pan, out, itr_div=None, ais_div=None, note=
     elif note:
         basis.append(f"(d) {note}")
     basis.append("(e) US tax withheld is shown in Annexure A for information only.")
+    if gsel:
+        basis.append("(f) Capital gain = sale proceeds less cost basis for each lot, converted as in the broker's tax report (Annexure B: Vested "
+                     "converts the US$ gain at one rate for the month of sale; INDmoney converts proceeds and cost at the rates for the months of "
+                     "sale and purchase). Within a year, short-term losses are set off against gains and long-term losses only against "
+                     "long-term gains (s.70). The gain is not shown under Capital Gain in Schedule FSI of the return for that year.")
+    part = [f"FY {fy}: INR {offered[fy]:,} of INR {rup(agg[fy][1]):,}" for fy in fys if div[fy] and offered[fy]]
+    if part:
+        basis.append(f"(g) Part of the year's foreign dividends was already offered to tax in the return (Schedule FSI, Other Sources) - "
+                     f"{'; '.join(part)}. Only the balance is declared here.")
+    if osel:
+        basis.append("(h) Interest = interest on uninvested cash and securities lending (SLIP) income credited by the broker, at the rate in its "
+                     "tax report (Annexure C). It is not shown in Schedule FSI of the return for that year.")
     el += [Paragraph(p, B) for p in basis]
-    el += [PageBreak(), Paragraph("Annexure A - Dividend-wise computation", H)]
-    for fy in fys:  # short names are tickers (Vested): keep them upper-case
+    if any(div.values()):
+        el += [PageBreak(), Paragraph("Annexure A - Dividend-wise computation", H)]
+    for fy in (fy for fy in fys if div[fy]):  # short names are tickers (Vested): keep them upper-case
         data = [["Date received", "Company", "Broker", "Gross (US$)", "Rate (INR/US$)", "Gross (INR)", "US tax (INR)"]]
         data += [[r["date"], Paragraph(r["company"] if len(r["company"]) <= 5 else r["company"].title(), S), r["broker"], f"{r['usd']:.2f}", f"{r['rate']}", f"{r['inr']:.2f}", f"{r['tax_inr']:.2f}"]
                  for r in sel if r["fy"] == fy]
         data.append(["Total", "", "", f"{agg[fy][0]:.2f}", "", f"{agg[fy][1]:.2f}", f"{agg[fy][2]:.2f}"])
         el += [Paragraph(f"Previous year {fy}", ss["Heading3"]), tbl(data, [22, 46, 20, 20, 24, 22, 22], True, True), Spacer(1, 4 * mm)]
+    if gsel:
+        el += [PageBreak(), Paragraph("Annexure B - Sale-wise capital gain computation", H)]
+    for fy in (fy for fy in fys if any(g["fy"] == fy for g in gsel)):
+        g = [x for x in gsel if x["fy"] == fy]
+        data = [["Sold", "Security", "Bought", "Term", "Qty", "Proceeds $", "Cost $", "Gain $", "Rate", "Gain (INR)"]]
+        data += [[x["date"], Paragraph(x["company"], S), x["acquired"], x["term"], f"{x['qty']:g}", f"{x['proceeds']:.2f}", f"{x['cost']:.2f}",
+                  f"{x['usd']:.2f}", f"{x['rate']}", f"{x['inr']:.2f}"] for x in g]
+        data.append(["Taxable gain", "", "", "", "", "", "", "", "", f"{gain[fy]:,}"])
+        el += [Paragraph(f"Previous year {fy}", ss["Heading3"]), tbl(data, [17, 20, 17, 10, 15, 17, 15, 14, 24, 21], True, True),
+               Spacer(1, 4 * mm)]
+    if osel:
+        el += [PageBreak(), Paragraph("Annexure C - Interest and securities lending income", H)]
+    for fy in (fy for fy in fys if intr[fy]):
+        o = [x for x in osel if x["fy"] == fy]
+        data = [["Date credited", "Nature", "Broker", "US$", "INR"]]
+        data += [[x["date"], "Securities lending" if x["kind"] == "Slip" else x["kind"], x["broker"], f"{x['usd']:.2f}", f"{x['inr']:.2f}"] for x in o]
+        data.append(["Total", "", "", f"{sum(x['usd'] for x in o):.2f}", f"{sum(x['inr'] for x in o):.2f}"])
+        el += [Paragraph(f"Previous year {fy}", ss["Heading3"]), tbl(data, [30, 40, 30, 35, 35], True, True), Spacer(1, 4 * mm)]
     SimpleDocTemplate(out, pagesize=A4, leftMargin=18 * mm, rightMargin=18 * mm, topMargin=15 * mm,
                       bottomMargin=15 * mm, title="FAST-DS 2026 - Computation Statement").build(el)
     return declared, total, payable
@@ -735,8 +841,10 @@ def parse_kv(items):
 def cmd_statement(a):
     rows = [dict(r, usd=float(r["usd"]), inr=float(r["inr"]), tax_inr=float(r["tax_inr"])) for r in csv.DictReader(open(a.csv))]
     _, info = xlsx_header(a.report)  # name/PAN come from the report, never retyped
+    gains = [r for r in load_dividends(a.gains)[2] if r["kind"] == "Capital gain"]
+    other = [r for r in load_dividends(a.interest)[2] if r["kind"] != "Capital gain"]
     declared, total, payable = build_statement(rows, a.fy, info["name"], info["pan"], a.out,
-                                               parse_kv(a.itr_div), parse_kv(a.ais_div), a.note)
+                                               parse_kv(a.itr_div), parse_kv(a.ais_div), a.note, gains, parse_kv(a.offered), other)
     print(f"declared {declared} total {total} payable {payable} -> {a.out}")
 
 
@@ -782,6 +890,10 @@ def cmd_selftest(_a):
     ws.append(["Client Name:", "Test Person"])
     ws.append(["Client PAN:", "ABCDE1234F"])
     ws.append(["Financial Year:", "2022-23"])
+    ws.append(["Short-term (Categorised as Income from Capital Gains)"])
+    ws.append(["Name of Stock", "Sell date", "Purchase date", "Qty sold"])
+    ws.append(["TWITTER INC.", "2022-10-31", "2022-04-25", 0.494462025, 54.2, 50.56, 26.8, 25, 0, 0, 81.22, 75.32, 2176.68, 1883, 0, 0, 293.68, "Alpaca"])
+    ws.append(["Total", 26.8, 25, 0, 0, 2176.68, 1883, 0, 0, 293.68])
     ws.append(["Dividend (Categorised as Income from Other Sources)"])
     ws.append(["Name of the company", "Date Received", "Rate", "Amount"])
     ws.append(["APPLE INC.", "2022-05-12", 76, 0.07, 5.32, 0.01, 0.76, "Alpaca"])
@@ -805,7 +917,11 @@ def cmd_selftest(_a):
     ws = wb.active
     ws.title = "Transaction History"
     ws.sheet_properties.tabColor = "FF3355FF"
-    for r in [["Dividends"], ["Security", "Dividend Date", "Per Share", "Received", "Tax", "Net", "Rate", "Net INR"],
+    hdr = ["Security", "Quantity Sold", "Date Acquired", "Buying Price (USD)", "Date Sold", "Selling Price (USD)", "Proceeds (USD)",
+           "Cost Basis (USD)", "Gains/Losses (USD)", "USD-INR Conversion Rate", "Gains/Losses (INR)"]
+    for r in [["Short Term Gains (Losses)"], hdr, ["NTNX", 7, "2023-04-29", 20.71, "2024-08-27", 36.57, "255.99", "144.97", None, 74.3871, None],
+              ["Long Term Gains (Losses)"], hdr, ["AAPL", 1, "2020-01-01", 300, "2024-09-02", 200, "200.00", "300.00", None, 80.0, None],
+              ["Dividends"], ["Security", "Dividend Date", "Per Share", "Received", "Tax", "Net", "Rate", "Net INR"],
               ["META", "2024-06-27", 0.5, 0.08, -0.02, 0.06, 83.2988, "5.00"],
               ["NIKE INC.", "2023-04-03", 0.4, 0.16, -0.04, 0.12, 82.0, "9.84"],  # same company/date as INDmoney row: must not dedupe
               ["Interest Income"], ["Interest Paid Date", "USD", "Rate", "INR"], ["2024-04-02", 0.01, 83.3739, "0.83"],
@@ -823,16 +939,26 @@ def cmd_selftest(_a):
     vrows, vinfo = extract_dividends(v)
     assert vinfo["broker"] == "Vested" and vinfo["pan"] == "ABCDE1234F" and vinfo["period"] == "Financial Year 2024-25", vinfo
     assert abs(vrows[0]["inr"] - 0.08 * 83.2988) < 1e-9 and vrows[0]["tax_usd"] == 0.02 and vrows[0]["broker"] == "Vested", vrows
-    assert vinfo["other_income"][0]["kind"] == "Interest" and vinfo["other_income"][0]["fy"] == "2024-25"
+    assert vinfo["other_income"][2]["kind"] == "Interest" and vinfo["other_income"][2]["fy"] == "2024-25"
+    sales = vinfo["other_income"][:2]  # ST gain 111.02 x 74.3871 = 8258.36; LT loss -8000 can't offset ST gain
+    assert [s["kind"] for s in sales] == ["Capital gain"] * 2 and rup(net_gain(sales)) == 8258, sales
+    assert net_gain([dict(term="Short", inr=-50), dict(term="Long", inr=80)]) == 30 and net_gain([dict(term="Short", inr=-5)]) == 0
     allrows, owners, other = load_dividends([x, v, v])  # v twice: re-download must not double, same-day repeats must stay
-    assert len(allrows) == 4 and len(owners) == 1 and len(other) == 2, (allrows, owners, other)
+    assert len(allrows) == 4 and len(owners) == 1 and len(other) == 5, (allrows, owners, other)
     assert rate_check(allrows) == {}  # INDmoney and Vested rates in the same month are not a Rule 115 problem
     res = analyze([x, v])
     y = {o["fy"]: o for o in res["years"]}
     assert y["2023-24"]["by_broker"] == {"INDmoney": 13.08, "Vested": 13.12} and y["2024-25"]["other_income"] == {"Vested interest": 1.67}, y
-    build_statement(allrows, ["2023-24", "2024-25"], "Test Person", "ABCDE1234F", pdf)
+    assert y["2024-25"]["gain"] == 8258 and len(res["gains"]) == 3 and y["2022-23"]["gain"] == 294, y["2022-23"]
+    declared, _, _ = build_statement(allrows, ["2023-24", "2024-25"], "Test Person", "ABCDE1234F", pdf, gains=res["gains"])
+    assert declared == {"2023-24": 26, "2024-25": 7 + 8258}, declared  # META 0.08 x 83.2988 = 6.66
     st = pdf_text(pdf)[0]
-    assert "Split by broker" in st and "RBI reference rate" in st, st[:400]
+    assert "Split by broker" in st and "RBI reference rate" in st and "Annexure B" in st, st[:400]
+    declared, total, _ = build_statement(allrows, ["2023-24"], "Test Person", "ABCDE1234F", pdf, offered={"2023-24": 20})
+    assert declared == {"2023-24": 6} and total == 6 and "Only the balance" in pdf_text(pdf)[0], declared  # 26 - 20 already in ITR
+    # INDmoney sale (taxable gain as INDmoney computed it) + Vested interest 2 x 0.83
+    declared, _, _ = build_statement(allrows, ["2022-23", "2024-25"], "Test Person", "ABCDE1234F", pdf, gains=res["gains"], other=res["other"])
+    assert declared == {"2022-23": 5 + 294, "2024-25": 7 + 8258 + 2} and "Annexure C" in pdf_text(pdf)[0], declared
     # schedule_fa(): layout of real ITR-2 PDF text (wrapped names/accounts, page-footer noise, trailing nature lines)
     fa = schedule_fa("\n".join([
         "A1 Details of Foreign Depository Accounts held ... 31st December, 2025", "1 2 3",
@@ -865,6 +991,7 @@ def cmd_selftest(_a):
     assert classify(845, 9960, 8384)[0] == "YES"
     assert classify(73, 12121, 12096)[:3] == ("PARTIAL", 25, 48)
     assert classify(594, 8884, None, fsi_os=594)[0] == "YES"
+    assert classify(4692, 24628, 21025, fsi_os=3793)[:3] == ("PARTIAL", 3793, 899)
     assert classify(5, 4461, None)[0] == "LIKELY NO" and classify(0, 100, 100)[0] == "N/A"
     print("selftest OK", tmp)
 
@@ -880,6 +1007,9 @@ def main():
     s.add_argument("--report", required=True, help="broker xlsx to read declarant name/PAN from")
     s.add_argument("--out", required=True); s.add_argument("--itr-div", nargs="*"); s.add_argument("--ais-div", nargs="*")
     s.add_argument("--note", help="free-text basis (d) explaining why the income was not offered, when --itr-div/--ais-div don't fit")
+    s.add_argument("--gains", nargs="*", default=[], help="broker xlsx whose sales (in --fy years) are declared as capital gain")
+    s.add_argument("--interest", nargs="*", default=[], help="Vested xlsx whose interest/SLIP income (in --fy years) is declared")
+    s.add_argument("--offered", nargs="*", help="FY=N foreign dividends already returned in that year's ITR (check's 'declared'); only the balance is declared")
     s.set_defaults(fn=cmd_statement)
     s = sp.add_parser("zip"); s.add_argument("--out", required=True); s.add_argument("items", nargs="+", help="LABEL=PATH, in order"); s.set_defaults(fn=cmd_zip)
     s = sp.add_parser("check", help="per FY: was the foreign dividend declared? YES/NO/PARTIAL + amount")

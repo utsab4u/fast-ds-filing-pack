@@ -1,6 +1,6 @@
 ---
 name: fast-ds-filing-pack
-description: Prepare an Indian FAST-DS 2026 Form 1 declaration for unreported foreign income (e.g. US dividends via INDmoney/Vested/Alpaca) - collect ITRs, broker tax reports, AIS and Foreign Assets Information PDFs, ask for what's missing, reconcile year by year, build the computation statement PDF and attachment ZIP, and give step-by-step portal, payment and Form 3 instructions. Use when someone wants to file FAST-DS / FADS 2026 Form 1, check which years' foreign dividends were missed, or prepare the Form 1 supporting ZIP.
+description: Prepare an Indian FAST-DS 2026 Form 1 declaration for unreported foreign income (e.g. US dividends, sale gains, interest and securities-lending income via INDmoney/Vested/Alpaca) - collect ITRs, broker tax reports, AIS and Foreign Assets Information PDFs, ask for what's missing, reconcile year by year, build the computation statement PDF and attachment ZIP, and give step-by-step portal, payment and Form 3 instructions. Use when someone wants to file FAST-DS / FADS 2026 Form 1, check which years' foreign dividends were missed, or prepare the Form 1 supporting ZIP.
 metadata:
   scope: category-1b-income
   deadline: "2026-12-31"
@@ -17,9 +17,10 @@ metadata:
 ## Hard rules
 1. Say once that you're not a CA. Form 1 can be refiled only until Form 2 issues (FAQ Q84); nothing paid is refundable.
 2. **Never** take portal credentials, log in, e-verify, submit or pay. The user does all portal actions; you prepare and review.
-3. **Mask PANs in chat** (`ABCDE****F`). Write the full PAN only inside the statement PDF (read from the broker report, never retyped). Delete temp text extracts when done.
-4. **Check the owner of every file.** Family members' reports get mixed in (same surname, same broker). `scan` prints owner and flags duplicates; stop if PANs differ from the ITRs.
+3. **Mask PANs in chat** (`ABCDE****F`). Write the full PAN only inside the statement PDF (read from the broker report, never retyped). Delete temp text extracts when done. Also mask foreign TINs (Schedule FSI/TR rows), broker account numbers and addresses. Never dump whole sheets or forms: Vested's "User Details" sheet has the DriveWealth and Vested account IDs, and Part A of Form 1 has the address. Print only the rows you need.
+4. **Check the owner of every file.** Family members' reports get mixed in (same surname, same broker). `scan` prints owner and flags duplicates; stop if PANs differ from the ITRs. Confirm the folder with the user before reading tax documents; `~/Downloads` usually holds other people's AIS/ITRs too.
 5. Deadline: Form 1 by **31-Dec-2026**. Leave days for portal issues.
+6. **Foreign income is more than dividends.** Check every section of every broker report for: dividends, sales (capital gain, including corporate cash-outs such as the Twitter take-private on 31-Oct-2022), interest on uninvested cash, securities lending (SLIP) and spinoffs. Anything left out of Form 1 is not covered by immunity, even ₹2.
 
 ## Setup
 ```bash
@@ -38,7 +39,7 @@ Ask where the files are (usually `~/Downloads`), then `$P $S scan <files...>`.
 | Need | Per | How the user gets it |
 |---|---|---|
 | ITR PDFs (acknowledgement + full form) | every AY since the foreign account opened | e-File → Income Tax Returns → View Filed Returns → download form PDF |
-| Broker US-stocks tax report (xlsx) | every FY since opening, per broker | INDmoney app → tax reports (consolidated report also works, `Dividend` sheet). Vested: `Summary-<PAN>-<name>-FY<yr>-Vested Finance.xlsx` only (ignore the Form 67 / Schedule FA/FSI/TR files); gross = received USD × Vested's rate, which is the RBI reference rate, not SBI TT; also lists foreign interest, flagged but not computed |
+| Broker US-stocks tax report (xlsx) | every FY since opening, per broker | INDmoney app → tax reports (consolidated report also works, `Dividend` sheet). Vested: `Summary-<PAN>-<name>-FY<yr>-Vested Finance.xlsx` only (ignore the Form 67 / Schedule FA/FSI/TR files); gross = received USD × Vested's rate, which is the RBI reference rate, not SBI TT; also lists foreign interest and securities-lending (SLIP) income, declared unless Schedule FSI covers dividends + interest. Vested sales (Short/Long Term Gains sections) are computed: gain = (proceeds − cost) × Vested's rate, netted per FY (s.70), checked against Schedule FSI Capital Gain. Vested reports before FY 2022-23 have no name/PAN, so owner can't be verified from them - confirm with the user. INDmoney sales are read from its Short-term/Long-term sections using its own taxable gain (sale and purchase at their own months' rates) |
 | AIS **PDF**, unlocked | each FY being checked | AIS → Download → PDF; open with PAN lowercase + DOB `DDMMYYYY`, save an unlocked copy (Print → Save as PDF). **AIS JSON is encrypted** (AIS Utility only) — ask for PDF |
 | Foreign Assets Information, unlocked | CY 2022 → latest | Compliance Portal **home page → Reports → Foreign Assets Information** → year → Download PDF. Not inside the AIS/TIS tabs; same password format. Missing years are normal |
 
@@ -59,19 +60,27 @@ Ask (record answers): resident (ROR) in each declared year? any other foreign ho
 | ITR dividends ≥ AIS Indian + broker foreign | offered → exclude (surplus is a domestic matter) |
 | ITR dividends ≈ AIS Indian, or ITR < AIS Indian + foreign | **not (fully) offered → declare** the year's foreign amount |
 | In between / AIS missing | ask for AIS; quarterly breakup (16/3–31/3 bucket matching foreign) is a hint only — round-number splits (1,000/1,000/…) mean nothing |
+| Schedule FSI (Other Sources) shows only part of the foreign dividends | **declare only the shortfall** (`check` shows it in Undeclared and the statement subtracts it as "Less: in ITR"). FSI can have one row per TIN, so add them up. If a broker's figure matches FSI exactly, that broker was declared |
+| Foreign sale gain: Schedule FSI Capital Gain = 0 | **declare** the broker's gain. Supporting hint: in Schedule CG "F Information about accrual/receipt of capital gain", row 3 (short-term at applicable rates) is 0 in the quarter of the sale |
+| Interest / SLIP | declare unless FSI Other Sources ≥ dividends + interest |
+
+Read Schedule FSI yourself whenever a verdict is UNKNOWN, or PARTIAL with the note "split is arithmetic only". The layout differs: ITR-3 numbers "v Other Sources" / "iv Capital Gains"; AY 2022-23 and older print "Dividends Gross" (no comma) and "Schedule TR Details Summary".
+
+If the user brings another analysis (a CA's or another tool's), reconcile it line by line. Small differences usually come from the exchange-rate method: Vested uses the RBI reference rate rather than SBI TT, and INDmoney converts a sale's proceeds and its cost at their own months' rates, where others use one rate for the gain. Keep the figure the attached broker report shows; if unsure, take the higher one. Never drop an item because it's small.
 
 Gotchas: the ITR **PDF** download sometimes saves 0 bytes — ask for the ITR **JSON** (same page) and read `ScheduleOS`/`DividendGross`, `PartA_GEN1.FilingStatus.ResidentialStatus`, and whether `ScheduleFSI`/`ScheduleFA` keys exist. From Apr-2026 AIS uses Income-tax Act 2025 labels ("Tax Year", `TDS-393` dividend codes); `ais` handles both. Unlocked copies may be saved to `~/Documents` — check there too.
 
 Show the user a year table: FY, form, foreign dividends, reported?, evidence, Schedule FA status, action. Note ITR-U is usually impossible here (US 25% withholding ≥ Indian tax on the dividend → no extra tax), and the latest AY can instead be revised (Schedule FSI/TR + Form 67) by 31-Mar of the following year.
 
 ### 3. Statement
-`$P $S statement --csv $T/divs.csv --fy <FYs to declare> --report <one broker xlsx of the declarant> --out <outdir>/01_Computation_Statement_FAST-DS_Form1.pdf --itr-div FY=N ... --ais-div FY=N ...`
+`$P $S statement --csv $T/divs.csv --fy <FYs to declare> --report <one broker xlsx of the declarant> --out <outdir>/01_Computation_Statement_FAST-DS_Form1.pdf --itr-div FY=N ... --ais-div FY=N ... [--gains <broker xlsx...>] [--interest <Vested xlsx...>] [--offered FY=N ...]` (`--gains`: only for FYs where `check` says the capital gain wasn't in Schedule FSI; `--offered`: the dividends `check` shows as already declared for a PARTIAL year, so only the Undeclared amount goes in)
 Open the PDF (Read tool) and check layout and figures. Payable = round(60% × Σ round(FY totals)).
 
 ### 4. ZIP
 Ask the user to export each declared FY's broker xlsx to PDF (Excel/Numbers → Save as PDF; the active "US Stocks" sheet is enough). Don't automate this: sandboxed Mac Excel's AppleScript `save as … PDF file format` times out on the file-access prompt, then silently writes nothing. Keep xlsx out of the ZIP (upload must be PDF/ZIP; spreadsheets inside are untested). Then:
 `$P $S zip --out <outdir>/FAST-DS_Form1_Supporting.zip Computation_Statement=<pdf> INDmoney_US_Stocks_Report_FY<fy>=<pdf> ... AIS_FY<fy>=<pdf> ... Foreign_Assets_Information_CY<yr>=<pdf>`
 It rewrites PDFs (fixes Excel's broken xref), numbers them, and audits encryption/text/size. All lines must say `encrypted=False, text=yes` and `OK`.
+The UI's Build attaches only INDmoney PDFs and AIS PDFs, so build the ZIP with `zip` when the user has Vested reports: add `Vested_Tax_Report_FY<fy>=<pdf>` for every declared year, especially years with a Vested sale or interest. `scan` doesn't recognise Vested PDF exports; pair them with an FY using the dates inside (reports before FY 2022-23 have no "Financial Year" line). Order: statement, then per FY: INDmoney, Vested, AIS. 13 PDFs for 5 years came to about 4.2 MB.
 
 ### 5. Entry guide
 Write `<outdir>/00_Form1_Entry_Guide.md` from the template below with the real rows and totals.
@@ -82,11 +91,23 @@ User fills Form 1, clicks Preview, saves it as PDF (Cmd+P). Read it and check: P
 ### 7. After filing
 Form 2 within 1 month after the filing month → pay within 2 months from the end of the month it's received (then +2 months at 1%/month; after that void). Then Form 3 once, then Form 4. Archive everything.
 
+The "Filed Form" PDF from View Filed Forms still carries a "Preview" mark and has no acknowledgement number. Have the user confirm on the portal that it's filed and e-verified. Its text does contain every I1 column, so review it with `pdf_text` (print Part B onward only, never Part A).
+
+**Refiling Form 1** (allowed until Form 2 issues, and before 31-Dec): the statement inside the ZIP must match the new Form 1 amounts. Before rebuilding, rename the filed ZIP, statement and entry guide `*_v1_filed.*`; regenerate the statement and the ZIP; have the user attach the new ZIP. Afterwards check that Form 2 shows the new payable amount; if it shows the old one, raise it before paying.
+
 ## Portal facts (observed Dec 2026)
 - Path: e-File → Income Tax Forms → File Income Tax Forms → **Forms as per other Acts** → Form 1 of FADS 2026 → Online/Original.
 - Part B lists four annexures; use **"Annexure to Undisclosed foreign income"** → Provide details. Inside: A1–A6 asset items → **No**; **I1. Any Income → Yes** → + Add Details per FY. "Attach Supporting Documents" sits under I1.
 - Text fields reject `> < &`. Passport only if claiming non-resident status.
+- I1 "Type of income" accepted 86 characters, e.g. "Dividend, capital gain and interest - US listed shares and ETFs (via INDmoney, Vested)". Use one row per FY; the order of rows doesn't matter.
 - Payment: e-Pay Tax → **Income-tax Act, 1961** → New Payment → tile "Foreign Assets of Small Taxpayers Disclosure Scheme, 2026 (ITNS 289)"; AY 2026-27 pre-filled; minor head **116** (non-corporate). Split: (a) Tax = 60% amount, (b) Fee = Category 2 fee, (c) Interest. Wrong head = no correction, no refund.
+
+## Known tool gaps (handle by hand)
+- UI Build doesn't attach Vested PDFs → use `zip` (step 4). Don't rebuild from the UI after hand-building the ZIP; it overwrites it.
+- Vested "Income from Spinoff" rows and INDmoney interest are not parsed (both were 0 in the reports seen so far). Check those sections for non-zero totals.
+- A sale gain that Schedule FSI shows only partly is declared in full.
+- INDmoney sale rows are read by position and assume the expense columns are filled (0s). If a gain looks wrong, compare it with the report's "Total" row.
+- `check` takes Schedule FSI as the only proof for sales and interest. If the user says a foreign gain was returned in Schedule CG without FSI, verify it and untick that year.
 
 ## Entry guide template
 ```markdown
@@ -100,7 +121,7 @@ A1–A6: No · I1. Any Income: Yes → + Add Details:
 |---|---|---|
 | Previous year | <FY> | <FY> |
 | Residential status | Resident | Resident |
-| Type of income | Dividend - US listed shares and ETFs (<custodian> via <app>) | same |
+| Type of income | Dividend[, capital gain and interest] - US listed shares and ETFs (via <apps>) | same |
 | Country | United States Of America | United States Of America |
 | Amount (INR) | <n> | <n> |
 Attach Supporting Documents: FAST-DS_Form1_Supporting.zip

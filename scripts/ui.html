@@ -199,7 +199,8 @@ async function refresh() {
 
 const money = x => "₹" + Number(x).toLocaleString("en-IN", { maximumFractionDigits:2 });
 const split = y => Object.entries(y.by_broker || {}).map(([b, x]) => `${esc(b)} ${money(x)}`).join("<br>")
-  + Object.entries(y.other_income || {}).map(([k, x]) => `<br><span style="color:var(--amb)">+ ${esc(k)} ${money(x)} (not included)</span>`).join("");
+  + Object.entries(y.other_income || {}).map(([k, x]) => `<br>+ ${esc(k)} ${money(x)} ${y.other_undeclared ? "(included)" : "(in ITR FSI)"}`).join("")
+  + (y.gain ? `<br>+ capital gain ${inr(y.gain)} ${y.gain_undeclared ? "(included)" : "(in ITR FSI)"}` : "");
 function status(n, need) { return n ? `<span class="badge b-YES">✓ ${n}</span>` : need ? `<span class="badge b-NO">missing</span>` : `<span class="badge b-other">none</span>`; }
 
 function render() {
@@ -239,7 +240,9 @@ function render() {
 
   const blocking = S.missing.filter(m => m.level === "error").length;
   const sel = S.years.filter(isTicked);
-  const tot = sel.reduce((a, y) => a + y.foreign, 0);
+  // same as build(): dividends less what the ITR already returned, plus undeclared sale gain and interest
+  const tot = sel.reduce((a, y) => a + y.foreign - (y.div_offered || 0) + (y.gain_undeclared ? y.gain : 0)
+    + (y.other_undeclared ? Math.round(Object.values(y.other_income || {}).reduce((s, x) => s + x, 0)) : 0), 0);
   $("#build").disabled = !sel.length;
   $("#buildhint").textContent = !sel.length ? "Tick at least one year." :
     `${sel.length} year(s), about ${inr(tot)} declared and ${inr(Math.round(tot * 0.6))} payable` + (blocking ? ` · ${blocking} blocking item(s) above. You can still build a draft.` : "");
@@ -340,8 +343,8 @@ function showResult(r) {
     </div>
     <h3>Form 1 · I1 rows to enter</h3>
     <table><tr><th>Previous year</th><th>Residential status</th><th>Type of income</th><th>Country</th><th class="num">Amount (INR)</th><th>Split (not entered)</th></tr>
-      ${Object.entries(r.declared).map(([fy, v]) => { const b = Object.keys(r.split[fy] || {});
-        return `<tr><td>${esc(fy)}</td><td>Resident</td><td>Dividend - US listed shares and ETFs${b.length ? " (via " + esc(b.join(", ")) + ")" : ""}</td><td>United States Of America</td><td class="num">${v.toLocaleString("en-IN")}</td><td class="mute">${split({ by_broker: r.split[fy] })}</td></tr>`; }).join("")}
+      ${Object.entries(r.declared).map(([fy, v]) =>
+        `<tr><td>${esc(fy)}</td><td>Resident</td><td>${esc(r.types[fy])}</td><td>United States Of America</td><td class="num">${v.toLocaleString("en-IN")}</td><td class="mute">${split({ by_broker: r.split[fy] })}</td></tr>`).join("")}
     </table>
     <p class="mute">Expected Parts C &amp; D: 4(ii) ${r.total} · 4(iii) ${r.total} · 4(iv)–(vi) 0 · 5 ${r.payable} · 6 0 · 7 ${r.payable}</p>
     ${r.notes.map(n => `<div class="flag warn"><b>${esc(n)}</b><span>Upload it and build again, or attach it some other way.</span></div>`).join("")}

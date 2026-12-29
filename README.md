@@ -8,7 +8,7 @@ It reads your own documents locally and tells you, per financial year, whether t
 
 ## What it does
 - **scan**: identifies each file (ITR, broker report, AIS, Foreign Assets Information), its owner (masked PAN) and period; flags duplicates and locked PDFs.
-- **check**: per FY, broker foreign dividends vs ITR dividends vs AIS Indian dividends → `YES` / `NO` / `PARTIAL` declared.
+- **check**: per FY, broker foreign dividends vs ITR dividends vs AIS Indian dividends → `YES` / `NO` / `PARTIAL` declared. Vested sales (realised capital gain) are checked against Schedule FSI Capital Gain.
 - **fa**: lists Schedule FA from ITR PDFs: broker/custodial (A2) and bank (A1) accounts, A3 holdings.
 - **statement** / **zip**: builds the computation statement PDF and an audited ZIP (≤ 5 MB) to attach to Form 1.
 

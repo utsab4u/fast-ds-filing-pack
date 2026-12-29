@@ -19,7 +19,7 @@ import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-from fastds_pack import ZIP_LIMIT, analyze, build_statement, build_zip, fa_report, mask, rate_check, scan_file, xlsx_header
+from fastds_pack import ZIP_LIMIT, analyze, build_statement, build_zip, fa_report, mask, rate_check, rup, scan_file, xlsx_header
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ALLOWED_EXT = (".pdf", ".xlsx", ".json")
@@ -108,10 +108,10 @@ def missing_docs(scanned, res):
         if y["verdict"] in DECLARE and "INDmoney" in (y.get("by_broker") or {}) and y["fy"] not in have_pdf:
             add("warn", f"INDmoney report PDF for FY {y['fy']} (for the ZIP)",
                 "Open the INDmoney xlsx in Excel/Numbers -> File -> Save as PDF (the 'US Stocks' sheet is enough) and upload it.")
+        if not y.get("other_undeclared"):
+            continue
         for k, inr in (y.get("other_income") or {}).items():
-            add("warn", f"FY {y['fy']}: foreign {k.split()[-1]} ₹{inr:,.2f} ({k.split()[0]}) is not in the dividend check or statement",
-                "It is undisclosed foreign income too if your ITR didn't include it. To cover it, add a Form 1 I1 row "
-                "(type: Interest) or ask a CA; this tool only computes dividends.")
+            add("info", f"FY {y['fy']}: foreign {k.split()[-1]} ₹{inr:,.2f} ({k.split()[0]}) is not in Schedule FSI - included in the statement if you tick the year")
     if any(r["broker"] == "Vested" for r in rows):
         add("info", "Vested converts at the RBI reference rate, not the SBI TT buying rate Rule 115 asks for",
             "Usually under 1% apart. The statement says which rate each broker used; a CA may ask for SBI TT reconversion.")
@@ -150,12 +150,15 @@ def label(s):
     return re.sub(r"[^A-Za-z0-9-]+", "_", s).strip("_")
 
 
-def income_type(brokers):
+def income_type(brokers, div=True, gain=False, interest=False):
     """Form 1 I1 'Type of income' text; portal rejects > < &."""
-    return "Dividend - US listed shares and ETFs" + (f" (via {', '.join(brokers)})" if brokers else "")
+    k = [k for k, on in (("dividend", div), ("capital gain", gain), ("interest", interest)) if on]
+    kind = (", ".join(k[:-1]) + " and " + k[-1] if len(k) > 1 else "".join(k)).capitalize()
+    what = " - US listed shares and ETFs" if div or gain else " - US brokerage cash and securities lending"
+    return kind + what + (f" (via {', '.join(brokers)})" if brokers else "")
 
 
-def entry_guide(name, declared, total, payable, split=None):
+def entry_guide(name, declared, total, payable, split=None, types=None):
     rows = list(declared.items())
     split = split or {}
     head = "| Field | " + " | ".join(f"Row {i}" for i in range(1, len(rows) + 1)) + " |"
@@ -170,7 +173,7 @@ def entry_guide(name, declared, total, payable, split=None):
         head, "|---|" + "---|" * len(rows),
         line("Previous year", [fy for fy, _ in rows]),
         line("Residential status", ["Resident"] * len(rows)),
-        line("Type of income", [income_type(list(split.get(fy, {}))) for fy, _ in rows]),
+        line("Type of income", [(types or {}).get(fy) or income_type(list(split.get(fy, {}))) for fy, _ in rows]),
         line("Country", ["United States Of America"] * len(rows)),
         line("Amount (INR)", [str(v) for _, v in rows]),
         line("(split, not entered)", [" + ".join(f"{b} {x:.2f}" for b, x in split.get(fy, {}).items()) or "-" for fy, _ in rows]),
@@ -192,17 +195,39 @@ def build(fys):
     res = analyze(files)
     seen = {}
     scanned = {f: scan_file(f, seen) for f in files}
-    report = next((f for f, s in scanned.items() if s.get("kind") in ("broker-us-stocks", "broker-consolidated", "broker-vested")), None)
-    if not report:
+    reports = [f for f, s in scanned.items() if s.get("kind") in ("broker-us-stocks", "broker-consolidated", "broker-vested")]
+    if not reports:
         raise ValueError("upload the broker xlsx first")
     if not fys:
         raise ValueError("tick at least one year to declare")
-    _, info = xlsx_header(report)  # name/PAN come from the report, never retyped
+    # name/PAN come from a report, never retyped; old Vested reports (pre FY 2022-23) have no User Details sheet
+    info = next((i for i in (xlsx_header(f)[1] for f in reports) if i.get("name") and i.get("pan")), None)
+    if not info:
+        raise ValueError("no broker report shows your name and PAN - upload an INDmoney report or a Vested report from FY 2022-23 on")
     itr_div = {fy: res["itrs"][fy]["div"] for fy in fys if res["itrs"].get(fy, {}).get("div") is not None}
     ais_div = {fy: res["ais"][fy] for fy in fys if fy in res["ais"]}
     stmt = os.path.join(OUT, "01_Computation_Statement_FAST-DS_Form1.pdf")
-    declared, total, payable = build_statement(res["rows"], fys, info["name"], info["pan"], stmt, itr_div, ais_div)
-    split = {y["fy"]: y["by_broker"] for y in res["years"] if y["fy"] in fys}
+    years = {y["fy"]: y for y in res["years"]}
+    rows = res["rows"]
+    offered = {fy: years[fy]["div_offered"] for fy in fys if years.get(fy, {}).get("div_offered")}  # declare only the Undeclared column
+    # shortcut: a sale counts in full when Schedule FSI shows only part of it; subtract fsi_cg too if that case ever appears
+    gains = [g for g in res["gains"] if years.get(g["fy"], {}).get("gain_undeclared")]
+    other = [o for o in res["other"] if years.get(o["fy"], {}).get("other_undeclared")]
+    declared, total, payable = build_statement(rows, fys, info["name"], info["pan"], stmt, itr_div, ais_div,
+                                               gains=gains, offered=offered, other=other)
+    split = {y["fy"]: dict(y["by_broker"]) for y in res["years"] if y["fy"] in fys}
+    types = {}
+    for fy in fys:
+        g, o = [x for x in gains if x["fy"] == fy], [x for x in other if x["fy"] == fy]
+        has_div = rup(sum(r["inr"] for r in rows if r["fy"] == fy)) > offered.get(fy, 0)  # some dividend left after what the ITR returned
+        if fy in offered:
+            split[fy]["already in ITR"] = -offered[fy]
+        if g:
+            split[fy]["capital gain"] = years[fy]["gain"]
+        if o:
+            split[fy]["interest"] = sum(x["inr"] for x in o)
+        types[fy] = income_type(sorted({r["broker"] for r in rows if r["fy"] == fy and has_div} | {x["broker"] for x in g + o}),
+                                has_div, bool(g), bool(o))
     items, notes = [("Computation_Statement", stmt)], []
     for fy in fys:
         if "INDmoney" in split.get(fy, {}):  # shortcut: Vested evidence not attached yet (out of scope for now)
@@ -218,9 +243,9 @@ def build(fys):
               for f, s in scanned.items() if s.get("kind") == "fai"]
     zpath = os.path.join(OUT, "FAST-DS_Form1_Supporting.zip")
     size, audit = build_zip(zpath, items)
-    guide = entry_guide(info["name"], declared, total, payable, split)
+    guide = entry_guide(info["name"], declared, total, payable, split, types)
     open(os.path.join(OUT, "00_Form1_Entry_Guide.md"), "w").write(guide)
-    return dict(declared=declared, split=split, total=total, payable=payable, notes=notes, guide=guide,
+    return dict(declared=declared, split=split, types=types, total=total, payable=payable, notes=notes, guide=guide,
                 zip_mb=round(size / 1048576, 2), zip_ok=size <= ZIP_LIMIT,
                 audit=[dict(name=n, pages=p, encrypted=e, text=t) for n, p, e, t in audit])
 
